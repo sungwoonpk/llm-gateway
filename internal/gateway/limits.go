@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
 	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/limiter"
@@ -91,8 +94,19 @@ func (g *Gateway) admit(w http.ResponseWriter, r *http.Request, in *info, team s
 		return nil, estimate{}, true
 	}
 	est = g.estimate(req, rt, lim)
-	tk, d, err := g.limiter.Admit(r.Context(), team, lim, est.tokens, est.cost)
+	ctx, span := g.tel.tracer.Start(r.Context(), "limiter.admit")
+	tk, d, err := g.limiter.Admit(ctx, team, lim, est.tokens, est.cost)
+	span.SetAttributes(attribute.Int64("llm_gateway.limit.reserved_tokens", est.tokens),
+		attribute.Bool("llm_gateway.limiter.degraded", g.limiter.Degraded()), attribute.Bool("llm_gateway.limit.allowed", err == nil && d.Allowed))
+	if err == nil && !d.Allowed {
+		span.SetAttributes(attribute.String("llm_gateway.limit.reason", string(d.Reason)))
+	}
 	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+	if err != nil {
+		g.tel.limited(team, "unavailable")
 		in.outcome, in.errText = "limiter_unavailable", err.Error()
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "rate_limiter_unavailable", "the rate limit store is unavailable and this gateway is set to refuse requests until it is back")
@@ -102,6 +116,7 @@ func (g *Gateway) admit(w http.ResponseWriter, r *http.Request, in *info, team s
 	if d.Allowed {
 		return tk, est, true
 	}
+	g.tel.limited(team, string(d.Reason))
 	switch d.Reason {
 	case limiter.ReasonBudget:
 		in.outcome = "budget_exceeded"
@@ -134,6 +149,19 @@ func setLimitHeaders(w http.ResponseWriter, lim limiter.Limits, d limiter.Decisi
 		h.Set("X-Budget-Remaining-Usd", strconv.FormatFloat(float64(d.BudgetRemaining)/1e6, 'f', 6, 64))
 		h.Set("X-Budget-Resets", d.BudgetResets.UTC().Format(time.RFC3339))
 	}
+}
+
+// costOf is what a finished request cost in dollars, from the usage the provider reported and the price of the target
+// that answered. It is zero when either is missing.
+func (g *Gateway) costOf(in *info) float64 {
+	if in.usage == nil {
+		return 0
+	}
+	p, ok := g.prices[priceKey{in.provider, in.upstreamModel}]
+	if !ok {
+		return 0
+	}
+	return float64(costOf(p, int64(in.usage.PromptTokens), int64(in.usage.CompletionTokens))) / 1e6
 }
 
 // settle replaces the reservation with what the request really used. A request that failed before any answer reached

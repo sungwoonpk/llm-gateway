@@ -49,6 +49,7 @@ type Gateway struct {
 	log    *slog.Logger
 	mux    *http.ServeMux
 
+	tel     *telemetry
 	limiter *limiter.Limiter
 	limits  map[string]limiter.Limits // by team name
 	prices  map[priceKey]config.Price
@@ -64,6 +65,7 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 		teams:  map[string]team{},
 		log:    log,
 		limits: map[string]limiter.Limits{},
+		tel:    newTelemetry(),
 		prices: map[priceKey]config.Price{},
 		// Replaced by SetLimiter when the counters are shared through Redis.
 		limiter: limiter.New(limiter.Options{Log: log}),
@@ -86,8 +88,9 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 	for name := range providers {
 		names = append(names, name)
 	}
-	opts = append([]router.Option{router.OnBreakerChange(func(provider string, from, to router.State) {
+	opts = append([]router.Option{router.WithObserver(g.tel), router.OnBreakerChange(func(provider string, from, to router.State) {
 		log.Warn("circuit breaker changed", "provider", provider, "from", from.String(), "to", to.String())
+		g.tel.breakerChanged(provider, to)
 	})}, opts...)
 	g.router = router.New(policyOf(cfg.Routing), names, opts...)
 	for _, t := range cfg.Teams {
@@ -146,6 +149,9 @@ type info struct {
 	keyID    string
 	model    string
 	provider string
+	// alias is the model alias the request resolved to. Unlike model, which is whatever the client wrote, it is always
+	// one the configuration defines, so it is safe to use as a metric label.
+	alias string
 	// upstreamModel is the name the answering provider knows the model by, which is what its price is listed under.
 	upstreamModel string
 	// outBytes is how much answer reached the client, for charging a request whose usage never arrived.
@@ -166,7 +172,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	in := &info{id: requestID(r), outcome: "ok"}
 	w.Header().Set("X-Request-Id", in.id)
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
-	g.mux.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxKey{}, in)))
+	ctx, span := g.tel.begin(r)
+	if span != nil {
+		if id := traceIDHeader(span); id != "" {
+			w.Header().Set("X-Trace-Id", id)
+		}
+	}
+	g.mux.ServeHTTP(rec, r.WithContext(context.WithValue(ctx, ctxKey{}, in)))
+	g.tel.end(span, in, rec.status, time.Since(start), g.costOf(in))
 
 	attrs := []any{
 		"request_id", in.id, "method", r.Method, "path", r.URL.Path, "status", rec.status,
@@ -279,6 +292,9 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	in.model, in.stream = req.Model, req.Stream
 
 	rt, ok := g.routes[req.Model]
+	if ok {
+		in.alias = req.Model
+	}
 	if t := g.teams[id.team]; !ok || (len(t.allowed) > 0 && !t.allowed[req.Model]) {
 		// The same answer for a model that does not exist and one this team may not use, so the list of models
 		// cannot be probed through another team's key.
