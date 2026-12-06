@@ -1,0 +1,69 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+
+	"github.com/sungwoonpk/llm-gateway/internal/config"
+	"github.com/sungwoonpk/llm-gateway/internal/gateway"
+	"github.com/sungwoonpk/llm-gateway/internal/httpserve"
+	"github.com/sungwoonpk/llm-gateway/internal/provider"
+)
+
+func newLogger(w io.Writer, level string) (*slog.Logger, error) {
+	var l slog.Level
+	if err := l.UnmarshalText([]byte(level)); err != nil {
+		return nil, fmt.Errorf("-log-level %q: use debug, info, warn or error", level)
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: l})), nil
+}
+
+func serveCmd(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("config", "", "path of the JSON configuration file (required)")
+	level := fs.String("log-level", "info", "debug, info, warn or error")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *path == "" {
+		fmt.Fprintln(stderr, "serve: -config is required")
+		return 2
+	}
+	log, err := newLogger(stderr, *level)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 2
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	providers, err := provider.Build(cfg.Providers, getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	gw, err := gateway.New(cfg, providers, log)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	log.Info("listening", "addr", ln.Addr().String(), "providers", len(cfg.Providers), "models", len(cfg.Models), "teams", len(cfg.Teams))
+	if err := httpserve.Serve(ctx, ln, gw, cfg.ShutdownTimeout.Duration); err != nil {
+		log.Error("stopped with an error", "error", err.Error())
+		return 1
+	}
+	log.Info("stopped")
+	return 0
+}

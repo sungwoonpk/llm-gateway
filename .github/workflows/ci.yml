@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Format, vet, staticcheck and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          # The newest patch of Go 1.26, not the exact version in go.mod, and not whatever older patch the runner
+          # image happens to have cached: an old patch of the standard library can fail the vulnerability scan.
+          go-version: "1.26.x"
+          check-latest: true
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "these files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - run: go vet ./...
+      - name: staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          staticcheck ./...
+      # An ignored error is how a failed write goes unnoticed. The exclusions are listed, with reasons, in .errcheck-excludes.
+      - name: errcheck
+        run: |
+          go install github.com/kisielk/errcheck@latest
+          errcheck -ignoretests -exclude .errcheck-excludes ./...
+      - name: gosec
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          gosec -quiet ./...
+      # The race detector matters here: a gateway is many goroutines sharing a handler, streams and a logger.
+      - name: Tests with the race detector, and coverage
+        run: go test -race -count=1 -timeout 10m ./... -coverprofile=cover.out -coverpkg=./...
+      - name: Coverage gate
+        run: |
+          total=$(go tool cover -func=cover.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "coverage: ${total}%"
+          awk -v t="$total" 'BEGIN { exit (t >= 85.0 ? 0 : 1) }' || { echo "coverage fell under 85%"; exit 1; }
+
+  vuln:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  build:
+    name: Build for ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      # There are no dependencies and no C code, so every target builds from this one machine.
+      - run: CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -o llm-gateway-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/llm-gateway
+
+  demo:
+    name: The demo shows what it claims
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - run: go build -o llm-gateway ./cmd/llm-gateway
+      - name: Run the demo and read its summary
+        run: |
+          ./llm-gateway demo | tee demo.txt
+          grep -E "plain request: 200, answered by mock-openai" demo.txt
+          grep -E "streamed request: 200, .* ends with \[DONE\]: true" demo.txt
+          grep -E "wrong key: 401 invalid_api_key" demo.txt
+          grep -E "model the team may not use: 404 model_not_found" demo.txt
+          grep -E "provider down: 502 upstream_error" demo.txt
+
+  separate-processes:
+    name: The gateway and the mock work as separate processes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - run: go build -o llm-gateway ./cmd/llm-gateway
+      - name: Start both, send a request through, stop both
+        run: |
+          ./llm-gateway keygen -id ci > keygen.txt
+          key=$(grep -o 'lgw-[0-9a-f]*' keygen.txt | head -1)
+          hash=$(grep -o '"sha256": "[0-9a-f]*"' keygen.txt | grep -o '[0-9a-f]\{64\}')
+          sed "s/REPLACE-WITH-THE-OUTPUT-OF-keygen/$hash/" examples/gateway.json > gateway.json
+
+          ./llm-gateway mock -addr 127.0.0.1:9001 -name mock-openai &
+          mock_pid=$!
+          ./llm-gateway serve -config gateway.json 2> gateway.log &
+          gw_pid=$!
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          code=$(curl -s -o answer.json -w '%{http_code}' http://127.0.0.1:8080/v1/chat/completions \
+            -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+            -d '{"model":"smart","messages":[{"role":"user","content":"hello from CI"}]}')
+          echo "with the key: $code"; cat answer.json
+          [ "$code" = "200" ]
+          grep -q "hello from CI" answer.json
+
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/chat/completions \
+            -H 'Authorization: Bearer wrong' -H 'Content-Type: application/json' -d '{}')
+          echo "with a wrong key: $code"
+          [ "$code" = "401" ]
+
+          kill -TERM $gw_pid
+          wait $gw_pid
+          echo "gateway exit code: $?"
+          grep -q '"msg":"stopped"' gateway.log
+          kill $mock_pid
+      - name: Gateway log on failure
+        if: failure()
+        run: cat gateway.log
