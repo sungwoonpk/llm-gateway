@@ -41,13 +41,32 @@ type Config struct {
 	Listen          string     `json:"listen"`
 	MaxBodyBytes    int64      `json:"max_body_bytes"`
 	ShutdownTimeout Duration   `json:"shutdown_timeout"`
+	Routing         Routing    `json:"routing"`
 	Providers       []Provider `json:"providers"`
 	Models          []Model    `json:"models"`
 	Teams           []Team     `json:"teams"`
 }
 
+// Routing is how hard the gateway tries before it gives up on a request. Every field has a default.
+type Routing struct {
+	// MaxAttemptsPerTarget counts the first try, so 2 is one retry on the same provider.
+	MaxAttemptsPerTarget int `json:"max_attempts_per_target"`
+	// MaxTotalAttempts caps the tries of one request across its whole provider chain.
+	MaxTotalAttempts int      `json:"max_total_attempts"`
+	BackoffInitial   Duration `json:"backoff_initial"`
+	BackoffMax       Duration `json:"backoff_max"`
+	// BreakerFailures is how many failures in a row open a provider's circuit breaker.
+	BreakerFailures int      `json:"breaker_failures"`
+	BreakerOpenFor  Duration `json:"breaker_open_for"`
+	// RetryBudgetRatio is how many retries each request to a provider earns. A pointer, because zero is a real setting
+	// (retries only from the starting allowance) and must be told apart from "not set".
+	RetryBudgetRatio *float64 `json:"retry_budget_ratio"`
+	RetryBudgetMax   float64  `json:"retry_budget_max"`
+}
+
 // Provider is one upstream. Type "openai" speaks the OpenAI chat-completions protocol, which also covers Ollama and
-// every other server that copies it.
+// every other server that copies it. Type "anthropic" speaks the Anthropic Messages API and is translated to and from
+// the OpenAI protocol.
 type Provider struct {
 	Name              string   `json:"name"`
 	Type              string   `json:"type"`
@@ -55,11 +74,18 @@ type Provider struct {
 	APIKeyEnv         string   `json:"api_key_env"`
 	RequestTimeout    Duration `json:"request_timeout"`
 	StreamIdleTimeout Duration `json:"stream_idle_timeout"`
+	// DefaultMaxTokens is used for type "anthropic" when the client sets no limit, because that API requires one.
+	DefaultMaxTokens int `json:"default_max_tokens"`
 }
 
-// Model maps the name clients use to a provider and the name that provider knows.
+// Model maps the name clients use to a chain of providers, tried in order.
 type Model struct {
-	Alias    string `json:"alias"`
+	Alias   string   `json:"alias"`
+	Targets []Target `json:"targets"`
+}
+
+// Target is one provider in a chain, and the name that provider knows the model by.
+type Target struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 }
@@ -85,6 +111,7 @@ const (
 	defaultRequestTimeout       = 60 * time.Second
 	defaultStreamIdle           = 30 * time.Second
 	ProviderTypeOpenAI          = "openai"
+	ProviderTypeAnthropic       = "anthropic"
 	maxConfigBytes              = 1 << 20
 	sha256HexLength             = 64
 	minimumBodyLimit      int64 = 1024
@@ -140,6 +167,32 @@ func (c *Config) applyDefaults() {
 	if c.ShutdownTimeout.Duration == 0 {
 		c.ShutdownTimeout.Duration = defaultShutdown
 	}
+	r := &c.Routing
+	if r.MaxAttemptsPerTarget == 0 {
+		r.MaxAttemptsPerTarget = 2
+	}
+	if r.MaxTotalAttempts == 0 {
+		r.MaxTotalAttempts = 4
+	}
+	if r.BackoffInitial.Duration == 0 {
+		r.BackoffInitial.Duration = 100 * time.Millisecond
+	}
+	if r.BackoffMax.Duration == 0 {
+		r.BackoffMax.Duration = 2 * time.Second
+	}
+	if r.BreakerFailures == 0 {
+		r.BreakerFailures = 5
+	}
+	if r.BreakerOpenFor.Duration == 0 {
+		r.BreakerOpenFor.Duration = 30 * time.Second
+	}
+	if r.RetryBudgetRatio == nil {
+		ratio := 0.1
+		r.RetryBudgetRatio = &ratio
+	}
+	if r.RetryBudgetMax == 0 {
+		r.RetryBudgetMax = 10
+	}
 	for i := range c.Providers {
 		p := &c.Providers[i]
 		if p.Type == "" {
@@ -176,8 +229,11 @@ func (c *Config) Validate() error {
 			providers[p.Name] = true
 			where = fmt.Sprintf("provider %q", p.Name)
 		}
-		if p.Type != ProviderTypeOpenAI {
-			bad("%s: unknown type %q (supported: %q)", where, p.Type, ProviderTypeOpenAI)
+		if p.Type != ProviderTypeOpenAI && p.Type != ProviderTypeAnthropic {
+			bad("%s: unknown type %q (supported: %q, %q)", where, p.Type, ProviderTypeOpenAI, ProviderTypeAnthropic)
+		}
+		if p.DefaultMaxTokens < 0 || (p.DefaultMaxTokens > 0 && p.Type != ProviderTypeAnthropic) {
+			bad("%s: default_max_tokens must not be negative, and only applies to type %q", where, ProviderTypeAnthropic)
 		}
 		u, err := url.Parse(p.BaseURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -186,6 +242,22 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Providers) == 0 {
 		bad("at least one provider is required")
+	}
+
+	r := c.Routing
+	switch {
+	case r.MaxAttemptsPerTarget < 1:
+		bad("routing: max_attempts_per_target must be at least 1")
+	case r.MaxTotalAttempts < 1:
+		bad("routing: max_total_attempts must be at least 1")
+	case r.BreakerFailures < 1:
+		bad("routing: breaker_failures must be at least 1")
+	case r.BackoffInitial.Duration > r.BackoffMax.Duration:
+		bad("routing: backoff_initial must not be longer than backoff_max")
+	case r.RetryBudgetRatio != nil && (*r.RetryBudgetRatio < 0 || *r.RetryBudgetRatio > 1):
+		bad("routing: retry_budget_ratio must be between 0 and 1")
+	case r.RetryBudgetMax < 1:
+		bad("routing: retry_budget_max must be at least 1")
 	}
 
 	aliases := map[string]bool{}
@@ -200,11 +272,22 @@ func (c *Config) Validate() error {
 			aliases[m.Alias] = true
 			where = fmt.Sprintf("model %q", m.Alias)
 		}
-		if !providers[m.Provider] {
-			bad("%s: provider %q is not defined", where, m.Provider)
+		if len(m.Targets) == 0 {
+			bad("%s: at least one target is required", where)
 		}
-		if m.Model == "" {
-			bad("%s: model is required", where)
+		seen := map[Target]bool{}
+		for j, t := range m.Targets {
+			tw := fmt.Sprintf("%s targets[%d]", where, j)
+			if !providers[t.Provider] {
+				bad("%s: provider %q is not defined", tw, t.Provider)
+			}
+			if t.Model == "" {
+				bad("%s: model is required", tw)
+			}
+			if seen[t] {
+				bad("%s: the same provider and model appear twice in one chain", tw)
+			}
+			seen[t] = true
 		}
 	}
 	if len(c.Models) == 0 {

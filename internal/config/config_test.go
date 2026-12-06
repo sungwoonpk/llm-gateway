@@ -14,7 +14,7 @@ const hashB = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
 func valid() string {
 	return `{
 	  "providers": [{"name": "p1", "base_url": "http://127.0.0.1:9001/v1/"}],
-	  "models": [{"alias": "smart", "provider": "p1", "model": "m"}],
+	  "models": [{"alias": "smart", "targets": [{"provider": "p1", "model": "m"}]}],
 	  "teams": [{"name": "t1", "models": ["smart"], "keys": [{"id": "k1", "sha256": "` + hashA + `"}]}]
 	}`
 }
@@ -94,7 +94,7 @@ func TestValidateReportsEverythingAtOnce(t *testing.T) {
 
 func TestDuplicates(t *testing.T) {
 	dupProvider := strings.Replace(valid(), `"providers": [`, `"providers": [{"name": "p1", "base_url": "http://x"},`, 1)
-	dupModel := strings.Replace(valid(), `"models": [`, `"models": [{"alias": "smart", "provider": "p1", "model": "m"},`, 1)
+	dupModel := strings.Replace(valid(), `"models": [`, `"models": [{"alias": "smart", "targets": [{"provider": "p1", "model": "m"}]},`, 1)
 	dupTeam := strings.Replace(valid(), `"teams": [`, `"teams": [{"name": "t1", "keys": [{"id": "z", "sha256": "`+hashB+`"}]},`, 1)
 	dupKey := strings.Replace(valid(), `"teams": [`, `"teams": [{"name": "t2", "keys": [{"id": "z", "sha256": "`+hashA+`"}]},`, 1)
 	for name, tc := range map[string]struct{ body, want string }{
@@ -162,5 +162,89 @@ func TestTheExampleConfigurationLoads(t *testing.T) {
 	// Left as it is, the placeholder must be refused: a copied example must not start with a usable key.
 	if _, err := Parse(b); err == nil || !strings.Contains(err.Error(), "64 lower-case hex") {
 		t.Fatalf("the unedited example should be refused: %v", err)
+	}
+}
+
+func TestRoutingDefaults(t *testing.T) {
+	c, err := Parse([]byte(valid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Routing
+	if r.MaxAttemptsPerTarget != 2 || r.MaxTotalAttempts != 4 || r.BackoffInitial.Duration != 100*time.Millisecond || r.BackoffMax.Duration != 2*time.Second ||
+		r.BreakerFailures != 5 || r.BreakerOpenFor.Duration != 30*time.Second || r.RetryBudgetRatio == nil || *r.RetryBudgetRatio != 0.1 || r.RetryBudgetMax != 10 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestRoutingCanBeSet(t *testing.T) {
+	body := strings.Replace(valid(), `"providers"`, `"routing": {"max_attempts_per_target": 1, "max_total_attempts": 9, "backoff_initial": "10ms", "backoff_max": "1s",
+		"breaker_failures": 3, "breaker_open_for": "5s", "retry_budget_ratio": 0, "retry_budget_max": 2}, "providers"`, 1)
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Routing
+	if r.MaxAttemptsPerTarget != 1 || r.MaxTotalAttempts != 9 || r.BackoffInitial.Duration != 10*time.Millisecond || r.BreakerFailures != 3 ||
+		r.BreakerOpenFor.Duration != 5*time.Second || *r.RetryBudgetRatio != 0 || r.RetryBudgetMax != 2 {
+		t.Fatalf("%+v: a ratio of zero is a setting, not a missing value", r)
+	}
+}
+
+func TestRoutingIsValidated(t *testing.T) {
+	cases := map[string]struct{ routing, want string }{
+		"negative attempts":      {`"max_attempts_per_target": -1`, "max_attempts_per_target"},
+		"negative total":         {`"max_total_attempts": -1`, "max_total_attempts"},
+		"negative breaker":       {`"breaker_failures": -2`, "breaker_failures"},
+		"backoff out of order":   {`"backoff_initial": "5s", "backoff_max": "1s"`, "backoff_initial"},
+		"ratio above one":        {`"retry_budget_ratio": 1.5`, "retry_budget_ratio"},
+		"negative ratio":         {`"retry_budget_ratio": -0.1`, "retry_budget_ratio"},
+		"budget below one retry": {`"retry_budget_max": -3`, "retry_budget_max"},
+		"unknown routing field":  {`"max_retries": 3`, "unknown field"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := strings.Replace(valid(), `"providers"`, `"routing": {`+tc.routing+`}, "providers"`, 1)
+			if _, err := Parse([]byte(body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestChains(t *testing.T) {
+	two := strings.Replace(valid(), `"providers": [`, `"providers": [{"name": "p2", "type": "anthropic", "base_url": "http://y", "default_max_tokens": 777},`, 1)
+	two = strings.Replace(two, `"targets": [{"provider": "p1", "model": "m"}]`, `"targets": [{"provider": "p1", "model": "m"}, {"provider": "p2", "model": "claude"}]`, 1)
+	c, err := Parse([]byte(two))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Models[0].Targets; len(got) != 2 || got[0].Provider != "p1" || got[1] != (Target{Provider: "p2", Model: "claude"}) {
+		t.Fatalf("%+v", got)
+	}
+	if c.Providers[0].Type != ProviderTypeAnthropic || c.Providers[0].DefaultMaxTokens != 777 {
+		t.Fatalf("%+v", c.Providers[0])
+	}
+}
+
+func TestChainsAreValidated(t *testing.T) {
+	cases := map[string]struct{ body, want string }{
+		"no targets":               {strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"targets": []`, 1), "at least one target"},
+		"target without model":     {strings.Replace(valid(), `"model": "m"`, `"model": ""`, 1), "model is required"},
+		"same target twice":        {strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"targets": [{"provider": "p1", "model": "m"}, {"provider": "p1", "model": "m"}]`, 1), "appear twice"},
+		"max tokens on openai":     {strings.Replace(valid(), `"base_url"`, `"default_max_tokens": 10, "base_url"`, 1), "default_max_tokens"},
+		"negative max tokens":      {strings.Replace(valid(), `"base_url"`, `"type": "anthropic", "default_max_tokens": -1, "base_url"`, 1), "default_max_tokens"},
+		"old single-provider form": {strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"provider": "p1", "model": "m"`, 1), "unknown field"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	same := strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"targets": [{"provider": "p1", "model": "m"}, {"provider": "p1", "model": "other"}]`, 1)
+	if _, err := Parse([]byte(same)); err != nil {
+		t.Fatalf("the same provider with a different model is a legitimate chain: %v", err)
 	}
 }

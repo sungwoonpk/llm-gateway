@@ -289,9 +289,9 @@ func TestSSEParsing(t *testing.T) {
 		"multi-line data":           {"data: {\"a\":\ndata: 1}\n\ndata: [DONE]\n\n", []string{"{\"a\":\n1}"}, ""},
 		"extra blank lines":         {"\n\ndata: {\"a\":1}\n\n\n\ndata: [DONE]\n\n", []string{`{"a":1}`}, ""},
 		"nothing after done":        {"data: [DONE]\n\ndata: {\"late\":1}\n\n", nil, ""},
-		"no DONE":                   {"data: {\"a\":1}\n\n", []string{`{"a":1}`}, "before [DONE]"},
-		"empty body":                {"", nil, "before [DONE]"},
-		"unfinished last event":     {"data: {\"a\":1}\n\ndata: {\"b\":2}", []string{`{"a":1}`}, "before [DONE]"},
+		"no DONE":                   {"data: {\"a\":1}\n\n", []string{`{"a":1}`}, "before it was finished"},
+		"empty body":                {"", nil, "before it was finished"},
+		"unfinished last event":     {"data: {\"a\":1}\n\ndata: {\"b\":2}", []string{`{"a":1}`}, "before it was finished"},
 		"error event":               {"data: {\"error\":{\"message\":\"overloaded\"}}\n\n", nil, "overloaded"},
 		"error event after content": {"data: {\"a\":1}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\n", []string{`{"a":1}`}, "boom"},
 	}
@@ -405,5 +405,20 @@ func TestStreamRequestsUsageAndSendsSSEAccept(t *testing.T) {
 	drain(t, s)
 	if accept != "text/event-stream" || !strings.Contains(string(body["stream_options"]), `"include_usage":true`) {
 		t.Fatalf("accept=%q stream_options=%s", accept, body["stream_options"])
+	}
+}
+
+func TestChatRefusesAnAbsurdlyLargeAnswer(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := []byte(strings.Repeat("x", 1<<20))
+		for i := 0; i < maxResponseBytes/len(chunk)+2; i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+	_, err := newProvider(t, h).Chat(context.Background(), request(t, plain), "m")
+	if ue := asUpstream(t, err); ue.Status != 0 || !strings.Contains(ue.Error(), "larger than") {
+		t.Fatalf("%v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/mock"
 	"github.com/sungwoonpk/llm-gateway/internal/provider"
+	"github.com/sungwoonpk/llm-gateway/internal/router"
 )
 
 const (
@@ -28,11 +30,14 @@ const (
 
 // harness is a gateway in front of one mock provider.
 type harness struct {
-	t    *testing.T
-	gw   *httptest.Server
-	mock *mock.Mock
-	logs *syncBuffer
+	t       *testing.T
+	gw      *httptest.Server
+	gateway *Gateway
+	mock    *mock.Mock
+	logs    *syncBuffer
 }
+
+func (h *harness) gwRouter(t *testing.T) *router.Router { return h.gateway.Router() }
 
 type syncBuffer struct {
 	mu sync.Mutex
@@ -81,30 +86,51 @@ func newHarness(t *testing.T, o options) *harness {
 	return fromProviders(t, o.maxBodyBytes, map[string]chat.Provider{"mock1": p}, m)
 }
 
+// testConfig is the configuration the tests run against, built the way a real one is: from JSON, through Parse, so that
+// the defaults and the validation apply.
 func testConfig(maxBody int64) *config.Config {
-	return &config.Config{
-		MaxBodyBytes: maxBody,
-		Models: []config.Model{
-			{Alias: "smart", Provider: "mock1", Model: "upstream-large"},
-			{Alias: "cheap", Provider: "mock1", Model: "upstream-small"},
-		},
-		Teams: []config.Team{
-			{Name: "team-a", Keys: []config.Key{{ID: "a1", SHA256: HashKey(keyA)}}},
-			{Name: "team-b", Models: []string{"cheap"}, Keys: []config.Key{{ID: "b1", SHA256: HashKey(keyB)}}},
-		},
-	}
+	return parseConfig(maxBody, `[
+		{"alias": "smart", "targets": [{"provider": "mock1", "model": "upstream-large"}]},
+		{"alias": "cheap", "targets": [{"provider": "mock1", "model": "upstream-small"}]}
+	]`, `[{"name": "mock1", "base_url": "http://127.0.0.1:1"}]`)
 }
 
-func fromProviders(t *testing.T, maxBody int64, providers map[string]chat.Provider, m *mock.Mock) *harness {
+func parseConfig(maxBody int64, models, providers string) *config.Config {
+	raw := fmt.Sprintf(`{
+		"max_body_bytes": %d,
+		"providers": %s,
+		"models": %s,
+		"teams": [
+			{"name": "team-a", "keys": [{"id": "a1", "sha256": %q}]},
+			{"name": "team-b", "models": ["cheap"], "keys": [{"id": "b1", "sha256": %q}]}
+		]
+	}`, maxBody, providers, models, HashKey(keyA), HashKey(keyB))
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		panic(err)
+	}
+	return cfg
+}
+
+func noSleep(context.Context, time.Duration) error { return nil }
+
+func fromProviders(t *testing.T, maxBody int64, providers map[string]chat.Provider, m *mock.Mock, opts ...router.Option) *harness {
+	t.Helper()
+	return fromConfig(t, testConfig(maxBody), providers, m, opts...)
+}
+
+func fromConfig(t *testing.T, cfg *config.Config, providers map[string]chat.Provider, m *mock.Mock, opts ...router.Option) *harness {
 	t.Helper()
 	logs := &syncBuffer{}
-	gw, err := New(testConfig(maxBody), providers, slog.New(slog.NewJSONHandler(logs, nil)))
+	// Retries wait for a real backoff in production. In tests the wait is skipped, so that they stay fast.
+	opts = append([]router.Option{router.WithSleep(noSleep)}, opts...)
+	gw, err := New(cfg, providers, slog.New(slog.NewJSONHandler(logs, nil)), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(gw)
 	t.Cleanup(srv.Close)
-	return &harness{t: t, gw: srv, mock: m, logs: logs}
+	return &harness{t: t, gw: srv, gateway: gw, mock: m, logs: logs}
 }
 
 func (h *harness) do(method, path, key, body string, headers ...string) *http.Response {

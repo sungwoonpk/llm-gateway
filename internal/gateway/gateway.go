@@ -20,13 +20,13 @@ import (
 
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
 	"github.com/sungwoonpk/llm-gateway/internal/config"
+	"github.com/sungwoonpk/llm-gateway/internal/router"
 )
 
+// route is the chain of providers behind one model alias.
 type route struct {
-	alias        string
-	providerName string
-	provider     chat.Provider
-	model        string
+	alias   string
+	targets []router.Target
 }
 
 type identity struct {
@@ -41,6 +41,7 @@ type team struct {
 // Gateway is an http.Handler.
 type Gateway struct {
 	cfg    *config.Config
+	router *router.Router
 	routes map[string]route
 	keys   map[[sha256.Size]byte]identity
 	teams  map[string]team
@@ -48,8 +49,9 @@ type Gateway struct {
 	mux    *http.ServeMux
 }
 
-// New wires the configuration to the providers. providers is keyed by provider name.
-func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logger) (*Gateway, error) {
+// New wires the configuration to the providers. providers is keyed by provider name. The options are for the router,
+// and exist so that tests can control time and the wait between retries.
+func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logger, opts ...router.Option) (*Gateway, error) {
 	g := &Gateway{
 		cfg:    cfg,
 		routes: map[string]route{},
@@ -58,12 +60,24 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 		log:    log,
 	}
 	for _, m := range cfg.Models {
-		p, ok := providers[m.Provider]
-		if !ok {
-			return nil, fmt.Errorf("model %q uses provider %q, which was not built", m.Alias, m.Provider)
+		rt := route{alias: m.Alias}
+		for _, t := range m.Targets {
+			p, ok := providers[t.Provider]
+			if !ok {
+				return nil, fmt.Errorf("model %q uses provider %q, which was not built", m.Alias, t.Provider)
+			}
+			rt.targets = append(rt.targets, router.Target{Provider: p, Name: t.Provider, Model: t.Model})
 		}
-		g.routes[m.Alias] = route{alias: m.Alias, providerName: m.Provider, provider: p, model: m.Model}
+		g.routes[m.Alias] = rt
 	}
+	names := make([]string, 0, len(providers))
+	for name := range providers {
+		names = append(names, name)
+	}
+	opts = append([]router.Option{router.OnBreakerChange(func(provider string, from, to router.State) {
+		log.Warn("circuit breaker changed", "provider", provider, "from", from.String(), "to", to.String())
+	})}, opts...)
+	g.router = router.New(policyOf(cfg.Routing), names, opts...)
 	for _, t := range cfg.Teams {
 		allowed := map[string]bool{}
 		for _, a := range t.Models {
@@ -88,6 +102,24 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 	return g, nil
 }
 
+func policyOf(r config.Routing) router.Policy {
+	p := router.Policy{
+		MaxAttemptsPerTarget: r.MaxAttemptsPerTarget,
+		MaxTotalAttempts:     r.MaxTotalAttempts,
+		BackoffInitial:       r.BackoffInitial.Duration,
+		BackoffMax:           r.BackoffMax.Duration,
+		Breaker:              router.BreakerConfig{FailureThreshold: r.BreakerFailures, OpenFor: r.BreakerOpenFor.Duration},
+		RetryBudget:          router.BudgetConfig{Max: r.RetryBudgetMax},
+	}
+	if r.RetryBudgetRatio != nil {
+		p.RetryBudget.Ratio = *r.RetryBudgetRatio
+	}
+	return p
+}
+
+// Router exposes the router, so that a caller such as the demo can look at the state of the circuit breakers.
+func (g *Gateway) Router() *router.Router { return g.router }
+
 // HashKey is how a key is stored in the configuration file.
 func HashKey(key string) string {
 	sum := sha256.Sum256([]byte(key))
@@ -101,6 +133,8 @@ type info struct {
 	keyID    string
 	model    string
 	provider string
+	attempts []string
+	fallback bool
 	stream   bool
 	outcome  string
 	usage    *chat.Usage
@@ -125,7 +159,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		attrs = append(attrs, "team", in.team, "key", in.keyID)
 	}
 	if in.model != "" {
-		attrs = append(attrs, "model", in.model, "provider", in.provider, "stream", in.stream)
+		attrs = append(attrs, "model", in.model, "stream", in.stream)
+	}
+	if in.provider != "" {
+		attrs = append(attrs, "provider", in.provider)
+	}
+	if len(in.attempts) > 0 {
+		attrs = append(attrs, "attempts", in.attempts, "fallback", in.fallback)
 	}
 	if in.ttft > 0 {
 		attrs = append(attrs, "ttft_ms", in.ttft.Milliseconds())
@@ -229,14 +269,13 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("the model %q does not exist or is not available to this key", req.Model))
 		return
 	}
-	in.provider = rt.providerName
-	w.Header().Set("X-Gateway-Provider", rt.providerName)
 
 	if req.Stream {
 		g.relayStream(w, r, in, req, rt)
 		return
 	}
-	resp, err := rt.provider.Chat(r.Context(), req, rt.model)
+	resp, res, err := g.router.Chat(r.Context(), req, rt.targets)
+	g.noteRouting(w, in, res)
 	if err != nil {
 		g.upstreamFailed(w, r, in, err)
 		return
@@ -246,22 +285,34 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(resp.Body)
 }
 
-// relayStream forwards a streamed answer. It reads the first chunk before it commits to a 200, so that a provider
-// that fails at the start produces a real error status, and so that a later milestone can try another provider while
-// nothing has been sent yet. After the first byte reaches the client, a failure can only be reported inside the stream.
+// noteRouting records which provider answered and how many tries it took, in the log and in headers the client can
+// read. It must run before the first byte of the body is written.
+func (g *Gateway) noteRouting(w http.ResponseWriter, in *info, res router.Result) {
+	in.attempts, in.fallback = res.AttemptLog(), res.Fallback
+	if res.Provider != "" {
+		in.provider = res.Provider
+		w.Header().Set("X-Gateway-Provider", res.Provider)
+	}
+	if n := res.Calls(); n > 0 {
+		w.Header().Set("X-Gateway-Attempts", strconv.Itoa(n))
+	}
+}
+
+// relayStream forwards a streamed answer. The router has already read the first chunk, and has already moved on to
+// another provider if the first one failed to deliver it, so a provider that fails at the start produces either an
+// answer from the next one or a real error status. After the first byte reaches the client a failure can only be
+// reported inside the stream.
 func (g *Gateway) relayStream(w http.ResponseWriter, r *http.Request, in *info, req *chat.Request, rt route) {
 	start := time.Now()
-	st, err := rt.provider.Stream(r.Context(), req, rt.model)
+	st, res, err := g.router.Stream(r.Context(), req, rt.targets)
+	g.noteRouting(w, in, res)
 	if err != nil {
 		g.upstreamFailed(w, r, in, err)
 		return
 	}
 	defer func() { _ = st.Close() }()
 
-	chunk, err := st.Recv()
-	if errors.Is(err, io.EOF) {
-		err = &chat.UpstreamError{Provider: rt.providerName, Err: errors.New("the stream ended without a single chunk")}
-	}
+	chunk, err := st.Recv() // the chunk the router read ahead, replayed
 	if err != nil {
 		g.upstreamFailed(w, r, in, err)
 		return
@@ -318,8 +369,12 @@ func (g *Gateway) upstreamFailed(w http.ResponseWriter, r *http.Request, in *inf
 	status, code, msg := classify(err)
 	in.outcome, in.errText = "upstream_error", err.Error()
 	var ue *chat.UpstreamError
-	if errors.As(err, &ue) && ue.RetryAfter > 0 && status == http.StatusTooManyRequests {
-		w.Header().Set("Retry-After", strconv.Itoa(int((ue.RetryAfter+time.Second-1)/time.Second)))
+	var ex *router.ExhaustedError
+	switch {
+	case errors.As(err, &ex) && ex.Last == nil && ex.RetryAfter > 0:
+		w.Header().Set("Retry-After", seconds(ex.RetryAfter))
+	case errors.As(err, &ue) && ue.RetryAfter > 0 && status == http.StatusTooManyRequests:
+		w.Header().Set("Retry-After", seconds(ue.RetryAfter))
 	}
 	writeError(w, status, code, msg)
 }
@@ -327,6 +382,19 @@ func (g *Gateway) upstreamFailed(w http.ResponseWriter, r *http.Request, in *inf
 // classify decides what the client is told about an upstream failure. The upstream's own words are passed on when they
 // help the client, but its status is not, because most upstream failures are the gateway's problem, not the client's.
 func classify(err error) (status int, code, msg string) {
+	var un *chat.UnsupportedError
+	var ex *router.ExhaustedError
+	if errors.As(err, &ex) && ex.Last == nil {
+		// No provider failed. Either none could express the request, which is the client's to change, or every
+		// provider was being kept out by its circuit breaker, which is nobody's fault and will pass.
+		if u := ex.Unsupported(); u != nil {
+			return http.StatusBadRequest, "unsupported_by_provider", u.Error()
+		}
+		return http.StatusServiceUnavailable, "all_providers_unavailable", "every provider for this model is temporarily unavailable"
+	}
+	if errors.As(err, &un) {
+		return http.StatusBadRequest, "unsupported_by_provider", un.Error()
+	}
 	var ue *chat.UpstreamError
 	if errors.As(err, &ue) && ue.Status != 0 {
 		text := chat.Message(ue.Body)
@@ -364,9 +432,10 @@ func (g *Gateway) listModels(w http.ResponseWriter, r *http.Request) {
 		OwnedBy string `json:"owned_by"`
 	}
 	data := []model{}
-	for alias, rt := range g.routes {
+	for alias := range g.routes {
 		if len(t.allowed) == 0 || t.allowed[alias] {
-			data = append(data, model{ID: alias, Object: "model", OwnedBy: rt.providerName})
+			// Which providers stand behind an alias is the operator's business, not the client's.
+			data = append(data, model{ID: alias, Object: "model", OwnedBy: "llm-gateway"})
 		}
 	}
 	sort.Slice(data, func(i, j int) bool { return data[i].ID < data[j].ID })
@@ -377,11 +446,13 @@ func errorBody(code, msg string) map[string]any {
 	return map[string]any{"error": map[string]any{"message": msg, "type": errorType(code), "code": code}}
 }
 
+func seconds(d time.Duration) string { return strconv.Itoa(int((d + time.Second - 1) / time.Second)) }
+
 func errorType(code string) string {
 	switch code {
 	case "invalid_api_key":
 		return "authentication_error"
-	case "invalid_request_error", "request_too_large", "model_not_found":
+	case "invalid_request_error", "request_too_large", "model_not_found", "unsupported_by_provider":
 		return "invalid_request_error"
 	}
 	return "api_error"

@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sungwoonpk/llm-gateway/internal/chat"
 	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/gateway"
 	"github.com/sungwoonpk/llm-gateway/internal/httpserve"
@@ -23,10 +22,13 @@ import (
 	"github.com/sungwoonpk/llm-gateway/internal/provider"
 )
 
-const demoKey = "lgw-demo-key-not-a-secret"
+const (
+	demoKey     = "lgw-demo-key-not-a-secret"
+	demoOpenFor = time.Second
+)
 
-// demoCmd starts a mock provider and a gateway inside this process, on free local ports, and walks through what the
-// gateway does. It needs no configuration, no key and no network.
+// demoCmd starts two mock providers and a gateway inside this process, on free local ports, and walks through what the
+// gateway does, an outage included. It needs no configuration, no key and no network.
 func demoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -36,68 +38,77 @@ func demoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	out := &lockedWriter{w: stdout}
 
 	// A little latency and a pause between words, so that streaming is visible and the timings are not all zero.
-	m := mock.New(mock.Options{Name: "mock-openai", Faults: mock.Faults{LatencyMs: 40, ChunkDelayMs: 15}})
-	mockLn, err := net.Listen("tcp", "127.0.0.1:0")
+	openai := mock.New(mock.Options{Name: "mock-openai", Faults: mock.Faults{LatencyMs: 40, ChunkDelayMs: 15}})
+	claude := mock.New(mock.Options{Name: "mock-anthropic", Faults: mock.Faults{LatencyMs: 40, ChunkDelayMs: 15}})
+	lnOpenAI, err1 := net.Listen("tcp", "127.0.0.1:0")
+	lnClaude, err2 := net.Listen("tcp", "127.0.0.1:0")
+	lnGateway, err3 := net.Listen("tcp", "127.0.0.1:0")
+	for _, err := range []error{err1, err2, err3} {
+		if err != nil {
+			fmt.Fprintln(stderr, "demo:", err)
+			return 1
+		}
+	}
+
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+		"routing": {"breaker_failures": 3, "breaker_open_for": %q, "backoff_initial": "10ms", "backoff_max": "50ms"},
+		"providers": [
+			{"name": "mock-openai", "base_url": "http://%s/v1", "request_timeout": "10s", "stream_idle_timeout": "10s"},
+			{"name": "mock-anthropic", "type": "anthropic", "base_url": "http://%s", "request_timeout": "10s", "stream_idle_timeout": "10s"}
+		],
+		"models": [
+			{"alias": "smart", "targets": [{"provider": "mock-openai", "model": "mock-large"}, {"provider": "mock-anthropic", "model": "mock-claude"}]},
+			{"alias": "cheap", "targets": [{"provider": "mock-openai", "model": "mock-small"}]}
+		],
+		"teams": [
+			{"name": "search", "keys": [{"id": "demo", "sha256": %q}]},
+			{"name": "interns", "models": ["cheap"], "keys": [{"id": "demo-intern", "sha256": %q}]}
+		]
+	}`, demoOpenFor.String(), lnOpenAI.Addr(), lnClaude.Addr(), gateway.HashKey(demoKey), gateway.HashKey("lgw-demo-intern-key"))))
 	if err != nil {
 		fmt.Fprintln(stderr, "demo:", err)
 		return 1
-	}
-	mockURL := "http://" + mockLn.Addr().String()
-
-	cfg := &config.Config{
-		MaxBodyBytes: 1 << 20,
-		Providers: []config.Provider{{
-			Name: "mock-openai", Type: config.ProviderTypeOpenAI, BaseURL: mockURL + "/v1",
-			RequestTimeout: config.Duration{Duration: 10 * time.Second}, StreamIdleTimeout: config.Duration{Duration: 10 * time.Second},
-		}},
-		Models: []config.Model{
-			{Alias: "smart", Provider: "mock-openai", Model: "mock-large"},
-			{Alias: "cheap", Provider: "mock-openai", Model: "mock-small"},
-		},
-		Teams: []config.Team{
-			{Name: "search", Keys: []config.Key{{ID: "demo", SHA256: gateway.HashKey(demoKey)}}},
-			{Name: "interns", Models: []string{"cheap"}, Keys: []config.Key{{ID: "demo-intern", SHA256: gateway.HashKey("lgw-demo-intern-key")}}},
-		},
 	}
 	providers, err := provider.Build(cfg.Providers, func(string) string { return "" })
 	if err != nil {
 		fmt.Fprintln(stderr, "demo:", err)
 		return 1
 	}
+
 	// The access log is written from the gateway's goroutines while this one prints the walk-through, so both go
-	// through one lock.
-	stdout = &lockedWriter{w: stdout}
-	logOut := io.Discard
+	// through one lock. The demo also reads each request's route back out of its log line.
+	tap := &logTap{}
+	var logOut io.Writer = tap
 	if *verbose {
-		logOut = stdout
+		logOut = io.MultiWriter(tap, out)
 	}
 	gw, err := gateway.New(cfg, providers, slog.New(slog.NewJSONHandler(logOut, nil)))
 	if err != nil {
 		fmt.Fprintln(stderr, "demo:", err)
 		return 1
 	}
-	gwLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		fmt.Fprintln(stderr, "demo:", err)
-		return 1
+
+	done := make(chan struct{}, 3)
+	for _, s := range []struct {
+		ln net.Listener
+		h  http.Handler
+	}{{lnOpenAI, openai}, {lnClaude, claude}, {lnGateway, gw}} {
+		go func() { _ = httpserve.Serve(ctx, s.ln, s.h, time.Second); done <- struct{}{} }()
 	}
-	base := "http://" + gwLn.Addr().String()
-	done := make(chan struct{}, 2)
-	go func() { _ = httpserve.Serve(ctx, mockLn, m, time.Second); done <- struct{}{} }()
-	go func() { _ = httpserve.Serve(ctx, gwLn, gw, time.Second); done <- struct{}{} }()
 	defer func() {
 		stop()
-		<-done
-		<-done
+		for i := 0; i < 3; i++ {
+			<-done
+		}
 	}()
 
-	d := &demo{base: base, out: stdout, ctx: ctx}
-	fmt.Fprintf(stdout, "llm-gateway demo: a mock provider and the gateway, both running in this process\n")
-	fmt.Fprintf(stdout, "gateway %s, provider %s (no key, no account, no network)\n\n", base, mockURL)
-	ok := d.run(m)
-	if !ok {
+	d := &demo{base: "http://" + lnGateway.Addr().String(), out: out, ctx: ctx, tap: tap, gw: gw, openai: openai, claude: claude}
+	fmt.Fprintf(out, "llm-gateway demo: two mock providers and the gateway, all running in this process\n")
+	fmt.Fprintf(out, "gateway %s, mock-openai %s, mock-anthropic %s (no key, no account, no network)\n\n", d.base, lnOpenAI.Addr(), lnClaude.Addr())
+	if !d.run() {
 		return 1
 	}
 	return 0
@@ -114,10 +125,63 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// logTap keeps the access log lines the gateway writes, so that the demo can show how a request was routed. Other log
+// lines, such as a circuit breaker changing state, are not requests and are not kept.
+type logTap struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (t *logTap) Write(p []byte) (int, error) {
+	var rec struct {
+		Msg string `json:"msg"`
+	}
+	if json.Unmarshal(p, &rec) == nil && rec.Msg == "request" {
+		t.mu.Lock()
+		t.lines = append(t.lines, strings.TrimSpace(string(p)))
+		t.mu.Unlock()
+	}
+	return len(p), nil
+}
+
+// route waits for the access log line of the n-th request (counting from 1) and returns the chain of attempts in it.
+func (t *logTap) route(n int) string {
+	for i := 0; i < 200; i++ {
+		t.mu.Lock()
+		var line string
+		if len(t.lines) >= n {
+			line = t.lines[n-1]
+		}
+		t.mu.Unlock()
+		if line != "" {
+			var rec struct {
+				Attempts []string `json:"attempts"`
+			}
+			_ = json.Unmarshal([]byte(line), &rec)
+			return strings.Join(rec.Attempts, " > ")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return "?"
+}
+
 type demo struct {
-	base string
-	out  io.Writer
-	ctx  context.Context
+	base           string
+	out            io.Writer
+	ctx            context.Context
+	tap            *logTap
+	gw             *gateway.Gateway
+	openai, claude *mock.Mock
+	sent           int // requests sent so far, which is how the access log lines are matched to them
+}
+
+type outcome struct {
+	status     int
+	provider   string
+	code       string
+	retryAfter string
+	text       string
+	route      string
 }
 
 func (d *demo) call(method, path, key, body string) (*http.Response, error) {
@@ -131,7 +195,46 @@ func (d *demo) call(method, path, key, body string) (*http.Response, error) {
 	return http.DefaultClient.Do(req)
 }
 
-func (d *demo) run(m *mock.Mock) bool {
+// ask sends one plain chat request and reports how it went.
+func (d *demo) ask(model, key, content string) (outcome, error) {
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, model, content)
+	resp, err := d.call(http.MethodPost, "/v1/chat/completions", key, body)
+	if err != nil {
+		return outcome{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var v struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&v)
+	d.sent++
+	o := outcome{status: resp.StatusCode, provider: resp.Header.Get("X-Gateway-Provider"), code: v.Error.Code, retryAfter: resp.Header.Get("Retry-After"), route: d.tap.route(d.sent)}
+	if len(v.Choices) > 0 {
+		o.text = v.Choices[0].Message.Content
+	}
+	return o, nil
+}
+
+func (o outcome) String() string {
+	switch {
+	case o.status == 200:
+		return fmt.Sprintf("200 from %s via %s", o.provider, o.route)
+	case o.retryAfter != "":
+		return fmt.Sprintf("%d %s, retry after %s s (%s)", o.status, o.code, o.retryAfter, o.route)
+	}
+	return fmt.Sprintf("%d %s via %s", o.status, o.code, o.route)
+}
+
+func (d *demo) breaker(name string) string { return d.gw.Router().Status()[name].State.String() }
+
+func (d *demo) run() bool {
 	say := func(format string, a ...any) { fmt.Fprintf(d.out, format+"\n", a...) }
 	fail := func(err error) bool { fmt.Fprintln(d.out, "demo failed:", err); return false }
 
@@ -145,6 +248,7 @@ func (d *demo) run(m *mock.Mock) bool {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
+	d.sent++
 	err = json.NewDecoder(resp.Body).Decode(&models)
 	_ = resp.Body.Close()
 	if err != nil {
@@ -158,27 +262,12 @@ func (d *demo) run(m *mock.Mock) bool {
 
 	// 2. A plain request.
 	start := time.Now()
-	resp, err = d.call(http.MethodPost, "/v1/chat/completions", demoKey, `{"model":"smart","messages":[{"role":"user","content":"What does a gateway do?"}]}`)
+	o, err := d.ask("smart", demoKey, "What does a gateway do?")
 	if err != nil {
 		return fail(err)
 	}
-	var plain struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage chat.Usage `json:"usage"`
-	}
-	err = json.NewDecoder(resp.Body).Decode(&plain)
-	_ = resp.Body.Close()
-	if err != nil || len(plain.Choices) == 0 {
-		return fail(fmt.Errorf("plain request: %v", err))
-	}
-	say("2. plain request: %d, answered by %s as model %s in %d ms", resp.StatusCode, resp.Header.Get("X-Gateway-Provider"), plain.Model, time.Since(start).Milliseconds())
-	say("   %q", plain.Choices[0].Message.Content)
-	say("   tokens: prompt %d, completion %d", plain.Usage.PromptTokens, plain.Usage.CompletionTokens)
+	say("2. plain request: %s in %d ms", o, time.Since(start).Milliseconds())
+	say("   %q", o.text)
 
 	// 3. A streamed request.
 	start = time.Now()
@@ -186,6 +275,7 @@ func (d *demo) run(m *mock.Mock) bool {
 	if err != nil {
 		return fail(err)
 	}
+	d.sent++
 	var first time.Duration
 	var text bytes.Buffer
 	sawDone, events := false, 0
@@ -220,15 +310,20 @@ func (d *demo) run(m *mock.Mock) bool {
 
 	// 4. Things the gateway refuses.
 	say("4. requests the gateway refuses:")
-	for _, c := range []struct{ label, key, body string }{
-		{"wrong key", "lgw-not-a-key", `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`},
-		{"model the team may not use", "lgw-demo-intern-key", `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`},
-		{"malformed request", demoKey, `{"model":"smart"}`},
+	for _, c := range []struct{ label, key, model string }{
+		{"wrong key", "lgw-not-a-key", "smart"},
+		{"model the team may not use", "lgw-demo-intern-key", "smart"},
+		{"malformed request", demoKey, ""},
 	} {
-		resp, err = d.call(http.MethodPost, "/v1/chat/completions", c.key, c.body)
+		body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, c.model)
+		if c.model == "" {
+			body = `{"model":"smart"}`
+		}
+		resp, err = d.call(http.MethodPost, "/v1/chat/completions", c.key, body)
 		if err != nil {
 			return fail(err)
 		}
+		d.sent++
 		var e struct {
 			Error struct {
 				Code string `json:"code"`
@@ -238,21 +333,72 @@ func (d *demo) run(m *mock.Mock) bool {
 		_ = resp.Body.Close()
 		say("   %s: %d %s", c.label, resp.StatusCode, e.Error.Code)
 	}
-	say("   the provider saw %d chat requests, and none of the 3 refused ones", m.Stats().Requests)
+	say("   the providers saw %d chat requests between them, and none of the 3 refused ones", d.openai.Stats().Requests+d.claude.Stats().Requests)
 
-	// 5. The provider goes down. Milestone 1 has one provider per model, so the client gets an honest error.
-	m.SetFaults(mock.Faults{ErrorRate: 1, ErrorStatus: 503})
-	resp, err = d.call(http.MethodPost, "/v1/chat/completions", demoKey, `{"model":"smart","messages":[{"role":"user","content":"anyone there?"}]}`)
+	// 5. The first provider of "smart" goes down.
+	say("\n5. mock-openai goes down (every call answers 503). \"smart\" is mock-openai first, mock-anthropic second:")
+	d.openai.SetFaults(mock.Faults{ErrorRate: 1, ErrorStatus: 503})
+	before := d.openai.Stats().Requests
+	for i := 1; i <= 4; i++ {
+		o, err = d.ask("smart", demoKey, fmt.Sprintf("question %d", i))
+		if err != nil {
+			return fail(err)
+		}
+		say("   request %d: %s", i, o)
+	}
+	say("   circuit breaker of mock-openai: %s", d.breaker("mock-openai"))
+	say("   mock-openai was asked %d times in all, and the last 2 requests never reached it", d.openai.Stats().Requests-before)
+
+	// 6. A stream during the outage.
+	resp, err = d.call(http.MethodPost, "/v1/chat/completions", demoKey, `{"model":"smart","stream":true,"messages":[{"role":"user","content":"and a stream, during the outage"}]}`)
 	if err != nil {
 		return fail(err)
 	}
-	var e struct {
-		Error struct {
-			Code string `json:"code"`
-		} `json:"error"`
+	d.sent++
+	sawDone = false
+	var streamText bytes.Buffer
+	sc = bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		data, found := strings.CutPrefix(sc.Text(), "data: ")
+		if found && data == "[DONE]" {
+			sawDone = true
+		}
+		var c struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if found && json.Unmarshal([]byte(data), &c) == nil && len(c.Choices) > 0 {
+			streamText.WriteString(c.Choices[0].Delta.Content)
+		}
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&e)
 	_ = resp.Body.Close()
-	say("\n5. provider down: %d %s (one provider per model for now: fallback routing is the next milestone)", resp.StatusCode, e.Error.Code)
+	say("6. streamed request during the outage: %d from %s, ends with [DONE]: %v", resp.StatusCode, resp.Header.Get("X-Gateway-Provider"), sawDone)
+	say("   %q (Anthropic events, translated to OpenAI chunks)", streamText.String())
+
+	// 7. The provider recovers.
+	d.openai.SetFaults(mock.Faults{})
+	say("\n7. mock-openai recovers. The breaker waits %s, then lets one request through to find out:", demoOpenFor)
+	time.Sleep(demoOpenFor + 100*time.Millisecond)
+	o, err = d.ask("smart", demoKey, "is it back?")
+	if err != nil {
+		return fail(err)
+	}
+	say("   request: %s", o)
+	say("   circuit breaker of mock-openai: %s", d.breaker("mock-openai"))
+
+	// 8. Everything is down.
+	say("\n8. both providers go down:")
+	d.openai.SetFaults(mock.Faults{ErrorRate: 1, ErrorStatus: 500})
+	d.claude.SetFaults(mock.Faults{ErrorRate: 1, ErrorStatus: 502})
+	for i := 1; i <= 3; i++ {
+		o, err = d.ask("smart", demoKey, fmt.Sprintf("anyone there? %d", i))
+		if err != nil {
+			return fail(err)
+		}
+		say("   request %d: %s", i, o)
+	}
 	return true
 }

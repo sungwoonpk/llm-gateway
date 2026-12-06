@@ -82,7 +82,7 @@ func writeConfig(t *testing.T, upstream string) string {
 	cfg := map[string]any{
 		"listen":    "127.0.0.1:0",
 		"providers": []any{map[string]any{"name": "up", "base_url": upstream + "/v1", "api_key_env": "UP_KEY", "request_timeout": "5s", "stream_idle_timeout": "5s"}},
-		"models":    []any{map[string]any{"alias": "smart", "provider": "up", "model": "real"}},
+		"models":    []any{map[string]any{"alias": "smart", "targets": []any{map[string]any{"provider": "up", "model": "real"}}}},
 		"teams":     []any{map[string]any{"name": "t", "keys": []any{map[string]any{"id": "k", "sha256": gateway.HashKey("lgw-test")}}}},
 	}
 	b, _ := json.Marshal(cfg)
@@ -232,15 +232,27 @@ func TestDemoTellsTheTruth(t *testing.T) {
 	text := out.String()
 	for _, want := range []string{
 		"1. models the team \"search\" may use: cheap, smart",
-		"2. plain request: 200, answered by mock-openai as model mock-large",
+		"2. plain request: 200 from mock-openai via mock-openai:ok",
 		"3. streamed request: 200,",
 		"ends with [DONE]: true",
 		"4. requests the gateway refuses:",
 		"wrong key: 401 invalid_api_key",
 		"model the team may not use: 404 model_not_found",
 		"malformed request: 400 invalid_request_error",
-		"the provider saw 2 chat requests, and none of the 3 refused ones",
-		"5. provider down: 502 upstream_error",
+		"the providers saw 2 chat requests between them, and none of the 3 refused ones",
+		// The outage: two tries on the first provider, then the second answers; the breaker opens and the dead provider
+		// is skipped.
+		"request 1: 200 from mock-anthropic via mock-openai:http_503 > mock-openai:http_503 > mock-anthropic:ok",
+		"request 2: 200 from mock-anthropic via mock-openai:http_503 > mock-openai:circuit_open > mock-anthropic:ok",
+		"request 4: 200 from mock-anthropic via mock-openai:circuit_open > mock-anthropic:ok",
+		"circuit breaker of mock-openai: open",
+		"mock-openai was asked 3 times in all, and the last 2 requests never reached it",
+		"6. streamed request during the outage: 200 from mock-anthropic, ends with [DONE]: true",
+		// Recovery: the breaker lets a test through, and it closes.
+		"request: 200 from mock-openai via mock-openai:ok",
+		"circuit breaker of mock-openai: closed",
+		"request 1: 502 upstream_error",
+		"request 3: 503 all_providers_unavailable, retry after 1 s (mock-openai:circuit_open > mock-anthropic:circuit_open)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the demo output lacks %q:\n%s", want, text)
@@ -251,7 +263,7 @@ func TestDemoTellsTheTruth(t *testing.T) {
 	}
 	var withLogs bytes.Buffer
 	run(context.Background(), []string{"demo", "-logs"}, noEnv, &withLogs, &errOut)
-	if !strings.Contains(withLogs.String(), `"msg":"request"`) {
-		t.Error("-logs did not print the access log")
+	if !strings.Contains(withLogs.String(), `"msg":"request"`) || !strings.Contains(withLogs.String(), `"msg":"circuit breaker changed"`) {
+		t.Error("-logs did not print the access log and the breaker changes")
 	}
 }

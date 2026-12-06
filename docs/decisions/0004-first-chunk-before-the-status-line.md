@@ -10,6 +10,10 @@ For a streamed request the gateway asks the provider for a stream, then reads th
 - Waiting for the first chunk costs the client nothing it was not already waiting for: the first token takes that long anyway.
 - It is the only point at which another provider can still be tried without the client noticing. After the first byte reaches the client, switching provider would splice two different answers together. Fallback routing (a later milestone) retries only before this point, and the documentation says so.
 
+## Status
+
+Milestone 2 built the failover this was preparing for: the router reads the first chunk, retries and moves on to the next provider before it hands the stream to the gateway. See [routing.md](../routing.md).
+
 ## Costs
 
 - A stream that fails after its first chunk still ends with an error event and no `[DONE]`. That is the best the protocol allows.

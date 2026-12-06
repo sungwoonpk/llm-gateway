@@ -9,22 +9,39 @@ One JSON file, passed with `llm-gateway serve -config FILE`. Unknown fields are 
 | `listen` | `127.0.0.1:8080` | Address to listen on. Plain HTTP: put a TLS-terminating proxy in front for anything beyond localhost. |
 | `max_body_bytes` | `4194304` | Largest request body accepted. Above it: 413. Minimum 1024. |
 | `shutdown_timeout` | `20s` | On SIGINT or SIGTERM, how long running requests (streams included) get to finish before they are cut. |
+| `routing` | all defaults | How hard to try, see below. |
 | `providers` | required | See below. |
 | `models` | required | See below. |
 | `teams` | required | See below. |
 
 Durations are strings such as `"250ms"` or `"2m"`.
 
+## routing
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_attempts_per_target` | `2` | Calls to one provider before moving on, the first included: 2 is one retry. 1 turns retries off. |
+| `max_total_attempts` | `4` | Calls across the whole chain for one request. Bounds how long a request can take to fail. |
+| `backoff_initial` | `100ms` | Ceiling of the first wait before a retry. It doubles each time. The wait is a random share of the ceiling. |
+| `backoff_max` | `2s` | Largest ceiling. A `Retry-After` above this means move on instead of waiting. |
+| `breaker_failures` | `5` | Failures in a row that open a provider's circuit breaker. |
+| `breaker_open_for` | `30s` | How long an open breaker keeps the provider out before it lets one test request through. |
+| `retry_budget_ratio` | `0.1` | Retries earned by each request to a provider. `0` means retries only from the starting allowance. |
+| `retry_budget_max` | `10` | Most retries that can be saved up. At least 1. |
+
+What these do is described in [routing.md](routing.md).
+
 ## providers
 
 | Field | Default | Meaning |
 |---|---|---|
 | `name` | required | Unique. Models refer to it. |
-| `type` | `openai` | Only `openai` exists: the OpenAI chat-completions protocol, which Ollama and many others copy. |
-| `base_url` | required | Without `/chat/completions`, for example `http://127.0.0.1:11434/v1`. |
+| `type` | `openai` | `openai`: the OpenAI chat-completions protocol, which Ollama and many others copy. `anthropic`: the Anthropic Messages API, translated to and from the OpenAI protocol ([anthropic-translation.md](anthropic-translation.md)). |
+| `base_url` | required | Without `/chat/completions` for `openai`, for example `http://127.0.0.1:11434/v1`. Without `/v1/messages` for `anthropic`, for example `https://api.anthropic.com`. |
 | `api_key_env` | none | Name of the environment variable that holds the provider's key. Leave it out for a server that needs none. If it is named and empty, start-up fails. |
 | `request_timeout` | `60s` | Whole-call limit for a plain request, and the wait for response headers on a streamed one. |
 | `stream_idle_timeout` | `30s` | Longest silence between two chunks of a streamed answer. |
+| `default_max_tokens` | `4096` | Only for `anthropic`: the limit used when the client sets none, because that API requires one. |
 
 Keys are never read from this file, so the file can be committed.
 
@@ -33,10 +50,17 @@ Keys are never read from this file, so the file can be committed.
 | Field | Meaning |
 |---|---|
 | `alias` | The name clients send as `model`. Unique. |
-| `provider` | A provider `name`. |
-| `model` | The name that provider knows. |
+| `targets` | The chain, in order: at least one `{"provider": "...", "model": "..."}`, where `provider` is a provider `name` and `model` is the name that provider knows. The same provider may appear twice with different models. The same provider and model twice is refused. |
 
-Clients only ever see aliases. Moving an alias to another provider or model is a configuration change.
+Clients only ever see aliases, and the model list does not say which providers stand behind them. Moving an alias to another provider or model, or adding a fallback, is a configuration change.
+
+```json
+{ "alias": "smart", "targets": [
+    { "provider": "openai", "model": "your-openai-model" },
+    { "provider": "anthropic", "model": "your-claude-model" } ] }
+```
+
+The first target answers while it is healthy. The others are fallbacks.
 
 ## teams
 

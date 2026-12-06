@@ -71,6 +71,18 @@ func (e *UpstreamError) Error() string {
 
 func (e *UpstreamError) Unwrap() error { return e.Err }
 
+// UnsupportedError means this provider cannot express this request, for example a request that uses tools sent to an
+// adapter that does not translate them. It is a fact about the pairing of the request and the provider, not a
+// mistake in the request: another provider in the chain may serve it, so a router moves on instead of giving up.
+type UnsupportedError struct {
+	Provider string
+	Feature  string
+}
+
+func (e *UnsupportedError) Error() string {
+	return fmt.Sprintf("provider %s cannot serve this request: %s is not supported", e.Provider, e.Feature)
+}
+
 // ErrStreamIdle is returned by a stream that produced nothing for longer than its idle limit.
 var ErrStreamIdle = errors.New("stream idle for too long")
 
@@ -148,6 +160,12 @@ func ParseRequest(body []byte) (*Request, error) {
 		r.WantsUsage = so.IncludeUsage
 	}
 	return r, nil
+}
+
+// Raw returns one top-level field of the request exactly as the client sent it.
+func (r *Request) Raw(name string) (json.RawMessage, bool) {
+	v, ok := r.fields[name]
+	return v, ok
 }
 
 // Body renders the request for an upstream: the same JSON, with the model replaced by the upstream's own name. For a

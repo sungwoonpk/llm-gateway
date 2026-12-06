@@ -1,13 +1,25 @@
 {
   "listen": "127.0.0.1:8080",
+  "routing": {
+    "max_attempts_per_target": 2,
+    "breaker_failures": 5,
+    "breaker_open_for": "30s"
+  },
   "providers": [
     { "name": "mock-openai", "base_url": "http://127.0.0.1:9001/v1" },
+    { "name": "mock-anthropic", "type": "anthropic", "base_url": "http://127.0.0.1:9002" },
     { "name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "request_timeout": "120s" }
   ],
   "models": [
-    { "alias": "smart", "provider": "mock-openai", "model": "mock-large" },
-    { "alias": "cheap", "provider": "mock-openai", "model": "mock-small" },
-    { "alias": "local", "provider": "ollama", "model": "llama3.2" }
+    {
+      "alias": "smart",
+      "targets": [
+        { "provider": "mock-openai", "model": "mock-large" },
+        { "provider": "mock-anthropic", "model": "mock-claude" }
+      ]
+    },
+    { "alias": "cheap", "targets": [{ "provider": "mock-openai", "model": "mock-small" }] },
+    { "alias": "local", "targets": [{ "provider": "ollama", "model": "llama3.2" }] }
   ],
   "teams": [
     {
