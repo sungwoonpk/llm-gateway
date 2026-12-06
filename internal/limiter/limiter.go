@@ -83,6 +83,9 @@ type Settlement struct {
 	ActualTokens   int64
 	ReservedCost   int64
 	ActualCost     int64
+	// Release also gives back the request itself, which an ordinary settlement keeps charged. It is for an admission
+	// that was undone before the request ran at all.
+	Release bool
 }
 
 // Store keeps the counters. Both operations are atomic with respect to every other caller of the same store.
@@ -252,6 +255,19 @@ func (l *Limiter) markUp() {
 	}
 }
 
+// Release undoes an admission whose request is not going to run, for instance because another limit refused it: the
+// request, the reserved tokens and the reserved cost all go back, as if Admit had not been called. Like Settle it
+// takes effect once, whichever of the two is called first.
+func (t *Ticket) Release() {
+	if t == nil || t.store == nil {
+		return
+	}
+	t.once.Do(func() {
+		t.s.Release = true
+		t.send()
+	})
+}
+
 // Settle replaces the estimate with the real usage. It does not depend on the request's context, which may already
 // be cancelled because the client went away, and it gives up after a short while: a settlement that cannot be made
 // leaves the estimate charged, which errs on the side of the limit.
@@ -261,12 +277,17 @@ func (t *Ticket) Settle(actualTokens, actualCost int64) {
 	}
 	t.once.Do(func() {
 		t.s.ActualTokens, t.s.ActualCost = actualTokens, actualCost
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := t.store.Settle(ctx, t.s); err != nil {
-			t.l.log.Warn("could not settle a reservation; the estimate stays charged", "team", t.s.Team, "error", err.Error())
-		}
+		t.send()
 	})
+}
+
+// send hands the settlement to the store. It must run inside t.once.
+func (t *Ticket) send() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := t.store.Settle(ctx, t.s); err != nil {
+		t.l.log.Warn("could not settle a reservation; the estimate stays charged", "team", t.s.Team, "error", err.Error())
+	}
 }
 
 // PeriodBounds names the period that contains now and says when it ends. Periods are in UTC.

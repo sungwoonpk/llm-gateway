@@ -97,11 +97,15 @@ func TestInflightGoesUpAndDown(t *testing.T) {
 
 func TestLimitedCountsByReason(t *testing.T) {
 	m := New()
-	m.Limited("t", "requests")
-	m.Limited("t", "requests")
-	m.Limited("t", "budget")
-	if got := testutil.ToFloat64(m.limited.WithLabelValues("t", "requests")); got != 2 {
+	m.Limited("t", "", "requests")
+	m.Limited("t", "", "requests")
+	m.Limited("t", "", "budget")
+	m.Limited("t", "ci-bot", "requests")
+	if got := testutil.ToFloat64(m.limited.WithLabelValues("t", "", "requests")); got != 2 {
 		t.Fatalf("%v", got)
+	}
+	if got := testutil.ToFloat64(m.limited.WithLabelValues("t", "ci-bot", "requests")); got != 1 {
+		t.Fatalf("a refusal by one key's own limit is counted under that key: %v", got)
 	}
 }
 
@@ -154,7 +158,7 @@ func TestMetricNamesFollowThePrometheusConventions(t *testing.T) {
 	m.ObserveRequest(Request{Team: "t", Model: "m", Provider: "p", Status: 200, Outcome: "ok", Duration: time.Millisecond, TTFT: time.Millisecond, Fallback: true, PromptTokens: 1, CompletionTokens: 1, CostUSD: 1})
 	m.Attempt("p", "ok", time.Millisecond)
 	m.BreakerChanged("p", 1, "open")
-	m.Limited("t", "requests")
+	m.Limited("t", "", "requests")
 	if problems, err := testutil.GatherAndLint(m.registry); err != nil {
 		t.Fatal(err)
 	} else {

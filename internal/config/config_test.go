@@ -328,6 +328,80 @@ func TestTeamLimits(t *testing.T) {
 	}
 }
 
+func withKeyLimits(limits, price string) string {
+	body := strings.Replace(valid(), `"sha256"`, `"limits": `+limits+`, "sha256"`, 1)
+	if price != "" {
+		body = strings.Replace(body, `"model": "m"`, `"model": "m", "price": `+price, 1)
+	}
+	return body
+}
+
+func TestKeyLimits(t *testing.T) {
+	body := withKeyLimits(`{"requests_per_minute": 10, "budget_usd": 2}`, `{"input_per_million_usd": 1, "output_per_million_usd": 2}`)
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := c.Teams[0].Keys[0].Limits
+	if l == nil || l.RequestsPerMinute != 10 || l.BudgetUSD != 2 || l.BudgetPeriod != "day" {
+		t.Fatalf("%+v", l)
+	}
+	if c.Teams[0].Limits != nil {
+		t.Fatal("limits on a key must not give the team any")
+	}
+	plain, err := Parse([]byte(valid()))
+	if err != nil || plain.Teams[0].Keys[0].Limits != nil {
+		t.Fatalf("a key without limits should have none: %v", err)
+	}
+}
+
+func TestKeyLimitsAreValidated(t *testing.T) {
+	price := `{"input_per_million_usd": 1, "output_per_million_usd": 2}`
+	for name, tc := range map[string]struct{ body, want string }{
+		"negative limit":       {withKeyLimits(`{"tokens_per_minute": -5}`, ""), `key "k1": limits must not be negative`},
+		"unknown period":       {withKeyLimits(`{"budget_usd": 1, "budget_period": "week"}`, price), `"day" or "month"`},
+		"period without sum":   {withKeyLimits(`{"budget_period": "month"}`, ""), `key "k1": budget_period is set`},
+		"budget without price": {withKeyLimits(`{"budget_usd": 1}`, ""), `key "k1" has a budget, so model "smart"`},
+		"unknown limit field":  {withKeyLimits(`{"rpm": 5}`, ""), "unknown field"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAKeyBudgetOnlyNeedsPricesForTheModelsItsTeamMayUse(t *testing.T) {
+	body := `{
+	  "providers": [{"name": "p1", "base_url": "http://127.0.0.1:9001/v1"}],
+	  "models": [
+	    {"alias": "cheap", "targets": [{"provider": "p1", "model": "m", "price": {"input_per_million_usd": 1, "output_per_million_usd": 2}}]},
+	    {"alias": "other", "targets": [{"provider": "p1", "model": "n"}]}
+	  ],
+	  "teams": [{"name": "t1", "models": ["cheap"], "keys": [{"id": "k1", "sha256": "` + hashA + `", "limits": {"budget_usd": 1}}]}]
+	}`
+	if _, err := Parse([]byte(body)); err != nil {
+		t.Fatalf("the model without a price is not reachable through this key: %v", err)
+	}
+	all := strings.Replace(body, `"models": ["cheap"], `, "", 1)
+	if _, err := Parse([]byte(all)); err == nil || !strings.Contains(err.Error(), `model "other"`) {
+		t.Fatalf("a key whose team may use every model needs every price: %v", err)
+	}
+}
+
+func TestKeyIDsAreUniqueWithinATeam(t *testing.T) {
+	two := strings.Replace(valid(), `{"id": "k1", "sha256": "`+hashA+`"}`, `{"id": "k1", "sha256": "`+hashA+`"}, {"id": "k1", "sha256": "`+hashB+`"}`, 1)
+	if _, err := Parse([]byte(two)); err == nil || !strings.Contains(err.Error(), `key id "k1" is used twice`) {
+		t.Fatalf("error = %v", err)
+	}
+	// The same id in two teams is fine: usage and limits are kept by team and id.
+	other := strings.Replace(valid(), `"teams": [`, `"teams": [{"name": "t0", "keys": [{"id": "k1", "sha256": "`+hashB+`"}]}, `, 1)
+	if _, err := Parse([]byte(other)); err != nil {
+		t.Fatalf("the same key id in two teams should be allowed: %v", err)
+	}
+}
+
 func TestLimitSettingsAreValidated(t *testing.T) {
 	price := `{"input_per_million_usd": 1, "output_per_million_usd": 2}`
 	for name, tc := range map[string]struct{ body, want string }{

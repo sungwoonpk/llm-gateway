@@ -23,7 +23,7 @@ The gateway serves Prometheus metrics at `GET /metrics` on a separate listener (
 | `fallbacks_total{model,provider}` | How often the first provider was not the one that answered |
 | `upstream_attempts_total{provider,outcome}`, `upstream_attempt_duration_seconds{provider}` | Every try, retries and skipped providers included |
 | `circuit_breaker_state{provider}`, `circuit_breaker_transitions_total{provider,to}` | Breakers |
-| `limited_total{team,reason}`, `limiter_degraded` | Limits and the state of the limit store |
+| `limited_total{team,key,reason}`, `limiter_degraded` | Limits and the state of the limit store |
 | `inflight_requests` | Load |
 
 A test checks that every query of the provisioned dashboard uses a metric and labels that exist, and that every metric has a panel.

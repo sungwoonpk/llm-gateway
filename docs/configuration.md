@@ -52,7 +52,7 @@ Metrics and traces, both off unless configured. See [observability.md](observabi
 
 | Field | Default | Meaning |
 |---|---|---|
-| `metrics_listen` | none | `host:port` on which `GET /metrics` serves Prometheus metrics. A listener of its own, and the configuration refuses the same address as `listen`: the page names teams and models and is not for clients. |
+| `metrics_listen` | none | `host:port` on which `GET /metrics` serves Prometheus metrics. A listener of its own, and the configuration refuses the same address as `listen`: the page names teams and models and is not for clients. It also serves `GET /usage`, the operator's usage report ([usage.md](usage.md)). |
 | `tracing.otlp_endpoint` | none | Base URL of an OTLP/HTTP receiver, such as `http://tempo:4318`. Spans are posted to its `/v1/traces`. A `tracing` block without it is refused. |
 | `tracing.service_name` | `llm-gateway` | |
 | `tracing.sample_ratio` | 1 | Share of new traces kept, 0 to 1. A request that arrives with a trace its caller already decided on follows the caller. |
@@ -96,9 +96,9 @@ The first target answers while it is healthy. The others are fallbacks.
 |---|---|
 | `name` | Unique. Appears in the access log. |
 | `models` | Aliases the team may use. Empty or missing means all of them. |
-| `keys` | At least one: `{"id": "...", "sha256": "..."}`. |
+| `keys` | At least one: `{"id": "...", "sha256": "...", "limits": {...}}`. The id is unique within the team. `limits` is optional and has the same fields as a team's: the key's own requests, tokens and budget, counted separately and on top of the team's. See [limits.md](limits.md#limits-on-a-single-key). |
 | `limits` | Optional: `requests_per_minute`, `tokens_per_minute`, `budget_usd` and `budget_period` (`day`, the default, or `month`). Zero or missing means no limit of that kind. See [limits.md](limits.md). |
 
-Only the SHA-256 of a key is stored, as 64 lower-case hex characters. `llm-gateway keygen -id NAME` makes a key and prints that line; give the team the key and paste the line here. A hash that appears twice is refused. The configuration is read once at start-up: change it, restart.
+Only the SHA-256 of a key is stored, as 64 lower-case hex characters. `llm-gateway keygen -id NAME` makes a key and prints that line; give the team the key and paste the line here. A hash that appears twice is refused, and so is a key id that appears twice in one team. The configuration is read once at start-up: change it, restart.
 
 A model that does not exist and a model the team may not use get the same 404, so one team's key cannot be used to find out which models exist.

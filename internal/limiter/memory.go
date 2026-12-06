@@ -142,6 +142,10 @@ func (m *Memory) Settle(_ context.Context, s Settlement) error {
 	now := m.now()
 	t := m.team(s.Team)
 	lim := s.Limits
+	if s.Release && lim.RequestsPerMinute > 0 {
+		// A bucket that is already full stays full: level never reports more than a bucket holds.
+		t.requests, t.hasReq = bucket{tokens: level(t.requests, t.hasReq, lim.RequestsPerMinute, now) + 1, at: now}, true
+	}
 	if lim.TokensPerMinute > 0 {
 		// What was reserved was capped at one bucket, so what is given back is capped the same way.
 		reserved := math.Min(float64(s.ReservedTokens), float64(lim.TokensPerMinute))

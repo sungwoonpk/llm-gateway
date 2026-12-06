@@ -34,7 +34,7 @@ The keys of the demo are `lgw-compose-demo-key` (team search, 6000 requests a mi
 
 ## Metrics
 
-`GET /metrics` on `metrics_listen`, a listener of its own, because the page names teams and models and is not for clients. See [decision 0014](decisions/0014-metrics-and-their-labels.md) for every metric and why the labels are what they are.
+`GET /metrics` on `metrics_listen`, a listener of its own, because the page names teams and models and is not for clients. The same listener serves `GET /usage`, the operator's report of what every key used ([usage.md](usage.md)). See [decision 0014](decisions/0014-metrics-and-their-labels.md) for every metric and why the labels are what they are.
 
 Useful queries:
 
@@ -45,7 +45,7 @@ Useful queries:
 | Which provider is answering? | `sum by (provider) (rate(llm_gateway_requests_total{status="200"}[1m]))` |
 | Is a provider failing? | `sum by (provider, outcome) (rate(llm_gateway_upstream_attempts_total[1m]))` (the outcome `slow` is a call that waited longer than the provider's `slow_after`, see [routing.md](routing.md#slow-calls)) |
 | What does a team cost per hour? | `sum by (team) (rate(llm_gateway_cost_usd_total[5m])) * 3600` |
-| Who is being refused? | `sum by (team, reason) (rate(llm_gateway_limited_total[1m]))` |
+| Who is being refused? | `sum by (team, key, reason) (rate(llm_gateway_limited_total[1m]))`: `key` is the key whose own limit refused the request, and empty when the team's limit did |
 
 The dashboard has panels for all of them: request rate by status, success rate, latency, time to first token, answers and fallbacks by provider, every try by outcome, breaker state and changes, tokens, spend by team, refusals by limit, and whether the limit store is degraded.
 

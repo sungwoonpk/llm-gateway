@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/gateway"
 	"github.com/sungwoonpk/llm-gateway/internal/mock"
+	"github.com/sungwoonpk/llm-gateway/internal/usage"
 )
 
 type syncBuffer struct {
@@ -685,5 +687,212 @@ func TestAnUnreachableCollectorIsReportedOnceInTheGatewaysOwnLog(t *testing.T) {
 	handle(io.ErrUnexpectedEOF)
 	if n := strings.Count(out.String(), "trace export failed"); n != 2 {
 		t.Fatalf("with no interval every error should be logged, got %d", n)
+	}
+}
+
+// usageOf reads GET /v1/usage with the test key and returns the requests the key and its team have made so far.
+func usageOf(t *testing.T, addr string) (code int, key, team int64) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/usage", nil)
+	req.Header.Set("Authorization", "Bearer lgw-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var r struct {
+		Totals     struct{ Requests int64 } `json:"totals"`
+		TeamTotals struct{ Requests int64 } `json:"team_totals"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&r)
+	return resp.StatusCode, r.Totals.Requests, r.TeamTotals.Requests
+}
+
+// eventually polls until f is true, for up to five seconds.
+func eventually(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !f() {
+		if time.Now().After(deadline) {
+			t.Fatalf("never happened: %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestUsageIsReportedToTheKeyAndToTheOperatorOnTheMetricsListener(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	path := writeConfigWith(t, up.URL, withObservability("127.0.0.1:0", ""))
+	api, logs, stop := startServe(t, path, upKey)
+	defer stop()
+	metrics := waitFor(t, logs, metricsAddr)
+	for range 3 {
+		if code := chatOnce(t, api); code != 200 {
+			t.Fatalf("status %d", code)
+		}
+	}
+	if code, key, team := usageOf(t, api); code != 200 || key != 3 || team != 3 {
+		t.Fatalf("the key's report: %d, key %d, team %d", code, key, team)
+	}
+	code, page := get(t, "http://"+metrics+"/usage")
+	var r struct {
+		Totals struct {
+			Requests, OK int64
+			CostUSD      float64 `json:"cost_usd"`
+		}
+		Teams []struct {
+			Team string
+			Keys []struct {
+				Key        string
+				Configured bool
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(page), &r); err != nil || code != 200 {
+		t.Fatalf("%d %v\n%s", code, err, page)
+	}
+	if r.Totals.Requests != 3 || r.Totals.OK != 3 || len(r.Teams) != 1 || r.Teams[0].Team != "t" || r.Teams[0].Keys[0].Key != "k" || !r.Teams[0].Keys[0].Configured {
+		t.Fatalf("the operator's report: %s", page)
+	}
+	// The operator's report is on the listener that clients cannot reach, and not on the API.
+	if code, _ := get(t, "http://"+api+"/usage"); code != 404 {
+		t.Fatalf("the API listener answered /usage with %d", code)
+	}
+	if !strings.Contains(logs.String(), `"usage_path":"/usage"`) {
+		t.Fatalf("the start-up log should say where the report is:\n%s", logs.String())
+	}
+}
+
+func TestTwoInstancesOnOneRedisReportTheSameUsage(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	mr := miniredis.RunT(t)
+	path := writeConfigWith(t, up.URL, withRedis(mr.Addr(), 1000, "local"))
+	a, _, stopA := startServe(t, path, upKey)
+	defer stopA()
+	b, _, stopB := startServe(t, path, upKey)
+	defer stopB()
+	for i := range 10 {
+		addr := a
+		if i%2 == 1 {
+			addr = b
+		}
+		if code := chatOnce(t, addr); code != 200 {
+			t.Fatalf("status %d", code)
+		}
+	}
+	// Each instance writes its own totals once a second, so ask until both have.
+	for _, addr := range []string{a, b} {
+		eventually(t, "an instance reporting all ten requests", func() bool {
+			code, key, team := usageOf(t, addr)
+			return code == 200 && key == 10 && team == 10
+		})
+	}
+}
+
+func TestTheLastTotalsAreWrittenWhenTheGatewayStops(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	mr := miniredis.RunT(t)
+	path := writeConfigWith(t, up.URL, withRedis(mr.Addr(), 1000, "local"))
+	addr, _, stop := startServe(t, path, upKey)
+	for range 4 {
+		chatOnce(t, addr)
+	}
+	stop() // well inside the one-second flush interval, so only the flush on the way out can write them
+	var found string
+	for _, k := range mr.Keys() {
+		if strings.Contains(k, ":usage:") {
+			found = k
+		}
+	}
+	if found == "" {
+		t.Fatalf("no usage was written before the gateway stopped; keys: %v", mr.Keys())
+	}
+	if got := mr.HGet(found, "requests:k"); got != "4" {
+		t.Fatalf("%s requests:k = %q, want 4", found, got)
+	}
+}
+
+func TestUsageSurvivesRedisBeingAway(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	mr := miniredis.RunT(t)
+	path := writeConfigWith(t, up.URL, withRedis(mr.Addr(), 1000, "allow"))
+	g, logs, stop := startServe(t, path, upKey)
+	defer stop()
+	chatOnce(t, g)
+	eventually(t, "the first request in Redis", func() bool { code, key, _ := usageOf(t, g); return code == 200 && key == 1 })
+
+	mr.Close()
+	for range 3 {
+		if code := chatOnce(t, g); code != 200 {
+			t.Fatalf("a request must not depend on the usage store: %d", code)
+		}
+	}
+	if code, _, _ := usageOf(t, g); code != 503 {
+		t.Fatalf("while Redis is away the report cannot be read: %d", code)
+	}
+	eventually(t, "the failure in the log", func() bool { return strings.Contains(logs.String(), "could not write usage totals") })
+
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	// The three that were counted while it was away are written when it is back, and the first one is not counted twice.
+	eventually(t, "all four requests in Redis", func() bool { code, key, _ := usageOf(t, g); return code == 200 && key == 4 })
+	eventually(t, "the recovery in the log", func() bool { return strings.Contains(logs.String(), "usage totals are being written again") })
+}
+
+func TestTheUsageLedgerUsesTheRedisPasswordToo(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	mr := miniredis.RunT(t)
+	mr.RequireAuth("s3cret")
+	path := writeConfigWith(t, up.URL, func(cfg map[string]any) {
+		cfg["limiter"] = map[string]any{"redis": map[string]any{"addr": mr.Addr(), "timeout": "200ms", "password_env": "REDIS_PASSWORD"}}
+	})
+	env := func(k string) string {
+		if k == "REDIS_PASSWORD" {
+			return "s3cret"
+		}
+		return upKey(k)
+	}
+	g, _, stop := startServe(t, path, env)
+	defer stop()
+	chatOnce(t, g)
+	eventually(t, "the request in the usage report, read back through the authenticated Redis", func() bool {
+		code, key, _ := usageOf(t, g)
+		return code == 200 && key == 1
+	})
+}
+
+func TestARecordIsNotWrittenToRedisOnTheRequestPath(t *testing.T) {
+	// The ledger flushes in the background. Without its loop running, nothing may reach Redis however many requests are
+	// recorded: a write on the request path would make every request wait for Redis.
+	mr := miniredis.RunT(t)
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+		"providers": [{"name": "p", "base_url": "http://127.0.0.1:1"}],
+		"models": [{"alias": "m", "targets": [{"provider": "p", "model": "x"}]}],
+		"limiter": {"redis": {"addr": %q}},
+		"teams": [{"name": "t", "keys": [{"id": "k", "sha256": %q}]}]
+	}`, mr.Addr(), gateway.HashKey("x"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, closer, err := buildUsage(cfg, noEnv, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	ledger.Record(usage.Entry{Team: "t", Key: "k", At: time.Now(), Counts: usage.Counts{Requests: 1}})
+	if keys := mr.Keys(); len(keys) != 0 {
+		t.Fatalf("a record reached Redis at once: %v", keys)
+	}
+	if err := ledger.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if keys := mr.Keys(); len(keys) != 1 {
+		t.Fatalf("a flush should write it: %v", keys)
 	}
 }

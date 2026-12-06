@@ -162,10 +162,11 @@ func (t *telemetry) end(span trace.Span, in *info, status int, took time.Duratio
 	span.End()
 }
 
-// limited counts a request refused by a limit.
-func (t *telemetry) limited(team, reason string) {
+// limited counts a request refused by a limit. key is the id of the key whose own limit refused it, or empty when the
+// team's limit did.
+func (t *telemetry) limited(team, key, reason string) {
 	if t.metrics != nil {
-		t.metrics.Limited(team, reason)
+		t.metrics.Limited(team, key, reason)
 	}
 }
 

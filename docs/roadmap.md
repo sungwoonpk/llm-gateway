@@ -7,11 +7,12 @@
 | 3 | Rate limits and budgets: token buckets for requests and tokens per minute, reserve an estimate then settle on the real count, per-team dollar budgets, a memory store and a Redis store, a policy for when Redis is down, two instances sharing a limit | done |
 | 4 | Observability: OpenTelemetry traces, Prometheus metrics, a Grafana dashboard provisioned from files, one docker compose for the whole stack | done |
 | 5 | Demo and measurements: one command that sends load, kills a provider and shows the success rate holding on the dashboard; the gateway's own overhead measured at p50 and p99 | done |
+| after 5 | Slow-call handling (`slow_after`) and hedged calls (`hedge`); limits per key; a usage ledger with a report for each key and for the operator | done |
 
 ## What is not there yet
 
-- The limits are per team, not per key, and they are read once at start-up like the rest of the configuration. There is no endpoint that reports a team's usage: the response headers and the access log are what there is.
-- Spend is counted from the prices written in the configuration, not from a provider's invoice, and it is not kept anywhere but the limiter's counters: a restart of an in-memory limiter forgets it.
+- Limits are read once at start-up like the rest of the configuration. A key's limits are a second set of counters next to its team's, not a share of the team's: a team's total is not divided among its keys.
+- Spend is counted from the prices written in the configuration, not from a provider's invoice. The usage ledger keeps it per key and day for 62 days (in Redis when the limiter is, otherwise in memory and gone at a restart), with no breakdown by model or provider and nothing finer than a day. See [usage.md](usage.md#not-verified).
 - No alert rules and no recording rules: the dashboard is for looking, and nothing pages anyone. Traces are not sampled by anything smarter than a ratio (no keeping all failed requests).
 - The Anthropic adapter does not translate tool calls, JSON mode or several choices. Those requests are served by an OpenAI-protocol provider in the chain, or answered with a 400 when none can. See [anthropic-translation.md](anthropic-translation.md).
 - The circuit breaker counts failures in a row, not a rate over a window, and the retry budget is kept per process. The limits, by contrast, can be shared between instances through Redis.

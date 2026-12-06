@@ -22,6 +22,7 @@ import (
 	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/limiter"
 	"github.com/sungwoonpk/llm-gateway/internal/router"
+	"github.com/sungwoonpk/llm-gateway/internal/usage"
 )
 
 // route is the chain of providers behind one model alias.
@@ -51,22 +52,29 @@ type Gateway struct {
 
 	tel     *telemetry
 	limiter *limiter.Limiter
-	limits  map[string]limiter.Limits // by team name
+	limits  map[string]limiter.Limits   // by team name
+	keyLims map[identity]limiter.Limits // by team and key id, only for keys that have limits of their own
 	prices  map[priceKey]config.Price
+	usage   *usage.Ledger
+	now     func() time.Time
 }
 
 // New wires the configuration to the providers. providers is keyed by provider name. The options are for the router,
 // and exist so that tests can control time and the wait between retries.
 func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logger, opts ...router.Option) (*Gateway, error) {
 	g := &Gateway{
-		cfg:    cfg,
-		routes: map[string]route{},
-		keys:   map[[sha256.Size]byte]identity{},
-		teams:  map[string]team{},
-		log:    log,
-		limits: map[string]limiter.Limits{},
-		tel:    newTelemetry(),
-		prices: map[priceKey]config.Price{},
+		cfg:     cfg,
+		routes:  map[string]route{},
+		keys:    map[[sha256.Size]byte]identity{},
+		teams:   map[string]team{},
+		log:     log,
+		limits:  map[string]limiter.Limits{},
+		keyLims: map[identity]limiter.Limits{},
+		tel:     newTelemetry(),
+		prices:  map[priceKey]config.Price{},
+		now:     time.Now,
+		// Replaced by SetUsage when the totals are shared through Redis.
+		usage: usage.New(usage.NewMemory(nil), usage.Options{Log: log}),
 		// Replaced by SetLimiter when the counters are shared through Redis.
 		limiter: limiter.New(limiter.Options{Log: log}),
 	}
@@ -103,18 +111,22 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 			allowed[a] = true
 		}
 		g.teams[t.Name] = team{allowed: allowed}
-		g.limits[t.Name] = limitsOf(t)
+		g.limits[t.Name] = limitsOf(t.Limits)
 		for _, k := range t.Keys {
 			raw, err := hex.DecodeString(k.SHA256)
 			if err != nil || len(raw) != sha256.Size {
 				return nil, fmt.Errorf("team %q key %q: bad sha256", t.Name, k.ID)
 			}
 			g.keys[[sha256.Size]byte(raw)] = identity{team: t.Name, keyID: k.ID}
+			if l := limitsOf(k.Limits); !l.Unlimited() {
+				g.keyLims[identity{team: t.Name, keyID: k.ID}] = l
+			}
 		}
 	}
 	g.mux = http.NewServeMux()
 	g.mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
 	g.mux.HandleFunc("GET /v1/models", g.listModels)
+	g.mux.HandleFunc("GET /v1/usage", g.keyUsage)
 	g.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok\n")
@@ -167,12 +179,15 @@ type info struct {
 	usage    *chat.Usage
 	ttft     time.Duration
 	errText  string
+	// limitedBy is "key" or "team" when one of their limits refused the request.
+	limitedBy string
 }
 
 type ctxKey struct{}
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	began := g.now() // the same moment on the gateway's own clock, which is what decides the day a request belongs to
 	in := &info{id: requestID(r), outcome: "ok"}
 	w.Header().Set("X-Request-Id", in.id)
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
@@ -184,6 +199,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g.mux.ServeHTTP(rec, r.WithContext(context.WithValue(ctx, ctxKey{}, in)))
 	g.tel.end(span, in, rec.status, time.Since(start), g.costOf(in))
+	g.recordUsage(r, in, began)
 
 	attrs := []any{
 		"request_id", in.id, "method", r.Method, "path", r.URL.Path, "status", rec.status,
@@ -206,6 +222,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.usage != nil {
 		attrs = append(attrs, "prompt_tokens", in.usage.PromptTokens, "completion_tokens", in.usage.CompletionTokens)
+	}
+	if in.limitedBy != "" {
+		attrs = append(attrs, "limited_by", in.limitedBy)
 	}
 	if in.errText != "" {
 		attrs = append(attrs, "error", in.errText)
@@ -307,11 +326,11 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tk, est, ok := g.admit(w, r, in, id.team, req, rt)
+	adm, est, ok := g.admit(w, r, in, id, req, rt)
 	if !ok {
 		return
 	}
-	defer g.settle(tk, in, est) // runs when the answer is done, whichever way it ended
+	defer g.settle(adm, in, est) // runs when the answer is done, whichever way it ended
 
 	if req.Stream {
 		g.relayStream(w, r, in, req, rt)
@@ -496,7 +515,7 @@ func errorType(code string) string {
 	switch code {
 	case "invalid_api_key":
 		return "authentication_error"
-	case "invalid_request_error", "request_too_large", "model_not_found", "unsupported_by_provider":
+	case "invalid_request_error", "request_too_large", "model_not_found", "team_not_found", "unsupported_by_provider":
 		return "invalid_request_error"
 	case "rate_limit_exceeded":
 		return "rate_limit_error"

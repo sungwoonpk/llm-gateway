@@ -10,6 +10,27 @@ Each team can have a limit on requests per minute, a limit on tokens per minute 
 }]
 ```
 
+## Limits on a single key
+
+A team's limits are shared by all its keys, so one busy service can use up everyone's allowance. A key may carry limits of its own, written the same way:
+
+```json
+"teams": [{
+  "name": "search",
+  "limits": { "requests_per_minute": 600, "budget_usd": 50 },
+  "keys": [
+    { "id": "web", "sha256": "..." },
+    { "id": "batch-job", "sha256": "...", "limits": { "requests_per_minute": 60, "budget_usd": 5 } }
+  ]
+}]
+```
+
+`batch-job` may send 60 requests a minute and spend $5 a day, and its requests also count against the team's 600 and $50. A key without limits is held only to its team's. A key's budget needs prices for the same models a team's does: every model the key's team may use. Key ids must be unique within a team, because the counters are kept by id.
+
+A request has to fit in both. The key is asked first, and if the team then refuses, the key's reservation is released completely, request included, so a key that the team keeps turning away does not lose capacity to requests that never ran. When the request ends, both are settled with the same real count ([decision 0017](decisions/0017-key-limits-and-a-usage-ledger.md)).
+
+A refusal says which one it was: `key "batch-job" of team "search" is over its requests per minute limit`, or `team "search" is over ...`. The access log has `limited_by` (`key` or `team`), and `llm_gateway_limited_total` has a `key` label that is empty when the team refused.
+
 ## How a request is counted
 
 1. The gateway estimates the request: its prompt (bytes of `messages` divided by four) plus the longest answer it allows (`max_completion_tokens`, then `max_tokens`, then `limiter.default_max_output_tokens`). For a budget it prices that at the most expensive target in the model's chain.
@@ -46,11 +67,11 @@ A refused budget is a 429 `budget_exceeded` with `X-Should-Retry: false` and no 
 | `X-Budget-Remaining-Usd` | The budget left after this request's reservation. |
 | `X-Budget-Resets` | When the budget period ends, as an RFC 3339 time. |
 
-Only the limits a team has are reported. Refusals: 429 `rate_limit_exceeded` and 429 `budget_exceeded`, see [api.md](api.md).
+Only the limits that apply are reported. When a key and its team both limit something, the headers describe whichever has less left of it, because that is the one that will stop the client first. Refusals: 429 `rate_limit_exceeded` and 429 `budget_exceeded`, see [api.md](api.md).
 
 ## Where the counters live
 
-Without a `limiter.redis` block they live in this process, which is right for one instance. With one, every instance that uses the same Redis shares them, so a team's limit holds however many instances there are. The Redis store does the check and the charge in one Lua script, and takes the time from the Redis server so that instances with different clocks still agree. See [decision 0012](decisions/0012-redis-for-shared-limits.md).
+Without a `limiter.redis` block they live in this process, which is right for one instance. With one, every instance that uses the same Redis shares them, so a team's or a key's limit holds however many instances there are. The Redis store does the check and the charge in one Lua script, and takes the time from the Redis server so that instances with different clocks still agree. See [decision 0012](decisions/0012-redis-for-shared-limits.md).
 
 ### When Redis is down
 
