@@ -10,7 +10,10 @@ Needs Go 1.26 or newer. The dependencies are a Redis client and miniredis for te
 | See total coverage | `make cover` |
 | Run every check CI runs on the code | `make check` |
 | Watch the whole thing work | `make demo` |
+| Send load, take a provider down and up, see the success rate | `make loadtest` ([performance.md](performance.md)) |
+| Measure what the gateway adds to a request | `make bench` |
 | Start the gateway with Redis, Prometheus, Tempo and Grafana (needs Docker) | `make stack-up`, then `make traffic`, then open <http://127.0.0.1:3000>; `make stack-down` removes it |
+| Take a provider down under load against that stack | `make failover`, with the dashboard open |
 
 `make lint` and `make vuln` need `staticcheck`, `errcheck`, `gosec` and `govulncheck`: `go install` each of `honnef.co/go/tools/cmd/staticcheck`, `github.com/kisielk/errcheck`, `github.com/securego/gosec/v2/cmd/gosec` and `golang.org/x/vuln/cmd/govulncheck`.
 
@@ -24,7 +27,8 @@ Needs Go 1.26 or newer. The dependencies are a Redis client and miniredis for te
 | The demo shows what it claims | `llm-gateway demo` runs and its output shows the outage, the failover, the breaker opening and closing, the 503 when everything is down, a rate limit refusing before a provider is reached, and a budget running out. |
 | Separate processes | Two mocks and the gateway start as three processes. A request goes through with a generated key and a wrong key is refused. The first provider is taken down over HTTP: the same request is answered by the second, through the Anthropic translation, for a plain and a streamed request. SIGTERM stops the gateway with exit code 0. |
 | Two gateways share one limit | `scripts/two-instances.sh` against a real Redis in a service container: two gateway processes share a team's limit of 10 a minute (30 requests alternated between them let 10 through), the Redis container is stopped and both keep serving by their own counters, then it is started and a gateway goes back to it. |
-| The compose stack works end to end | `docker compose up` builds the image and starts the gateway, two mocks, Redis, Prometheus, Tempo and Grafana, and `scripts/check-stack.sh` checks it from outside: a request is answered and its trace id echoed, Prometheus scrapes the gateway and has the series, Grafana has the provisioned dashboard and both datasources, every query of the dashboard runs, and Tempo has the trace of the request, with no prompt in it. |
+| Load test and overhead measurement | `llm-gateway loadtest -self` sends 50 requests a second for 15 seconds, takes the first provider down for the middle third and fails if the success rate of the run or of any phase is below 99%; the output must show the first provider answering, then the second, then the first again. The same with streamed answers. A quick `bench` run, which fails above 50 ms of added latency at p99: a limit far above the real figure, there to catch something broken on a shared runner. |
+| The compose stack works end to end | `docker compose up` builds the image and starts the gateway, two mocks, Redis, Prometheus, Tempo and Grafana, and `scripts/check-failover.sh` runs first, while nothing else has sent traffic: it takes the first provider down under load and requires the dashboard's own success-rate query (read from Grafana) to stay at 0.99 or above over the run, the second provider to have answered, and the first provider's breaker to have opened. Then `scripts/check-stack.sh` checks it from outside: a request is answered and its trace id echoed, Prometheus scrapes the gateway and has the series, Grafana has the provisioned dashboard and both datasources, every query of the dashboard runs, and Tempo has the trace of the request, with no prompt in it. |
 | CodeQL | Static analysis. |
 
 ## Testing approach
@@ -33,6 +37,7 @@ Needs Go 1.26 or newer. The dependencies are a Redis client and miniredis for te
 - The server-sent-event parser is also tested against hand-written bodies the mock never produces: CRLF line ends, comments, multi-line data, a missing `[DONE]`, an error event, an oversized event.
 - Properties that matter are tested where they can fail: a refused request must not reach the provider (the provider's request counter stays at zero), a stream must arrive incrementally (the first chunk is read long before the last), a client that leaves must cancel the upstream call.
 - Time is injected where it matters. The router takes a clock, a sleep and a source of jitter, so a circuit breaker's open period and a backoff are tested without waiting and without flakiness. The gateway tests use the same options.
+- The load generator is tested against local servers that stall or fail on purpose: the schedule is kept when the server is slower than the whole run, latency is counted from the scheduled moment (a request that was due a second ago and is answered at once has a latency of a second), a stream without `[DONE]` is not an answer, a request the generator cannot hold is reported. The statistics are tested on made-up samples, and `loadtest` and `bench` end to end through `run`, including the exit codes.
 - Tests that passed on the first run were checked by breaking the code on purpose, for example by letting a truncated stream look finished, ignoring the team allow-list, treating a 400 as a reason to fail over, or letting a half-open breaker run several tests at once, and confirming a test failed.
 
 ## The limiter's tests

@@ -8,18 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/gateway"
-	"github.com/sungwoonpk/llm-gateway/internal/httpserve"
 	"github.com/sungwoonpk/llm-gateway/internal/mock"
-	"github.com/sungwoonpk/llm-gateway/internal/provider"
 )
 
 const (
@@ -43,19 +38,17 @@ func demoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	out := &lockedWriter{w: stdout}
 
 	// A little latency and a pause between words, so that streaming is visible and the timings are not all zero.
-	openai := mock.New(mock.Options{Name: "mock-openai", Faults: mock.Faults{LatencyMs: 40, ChunkDelayMs: 15}})
-	claude := mock.New(mock.Options{Name: "mock-anthropic", Faults: mock.Faults{LatencyMs: 40, ChunkDelayMs: 15}})
-	lnOpenAI, err1 := net.Listen("tcp", "127.0.0.1:0")
-	lnClaude, err2 := net.Listen("tcp", "127.0.0.1:0")
-	lnGateway, err3 := net.Listen("tcp", "127.0.0.1:0")
-	for _, err := range []error{err1, err2, err3} {
-		if err != nil {
-			fmt.Fprintln(stderr, "demo:", err)
-			return 1
-		}
-	}
+	faults := mock.Faults{LatencyMs: 40, ChunkDelayMs: 15}
 
-	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+	// The access log is written from the gateway's goroutines while this one prints the walk-through, so both go
+	// through one lock. The demo also reads each request's route back out of its log line.
+	tap := &logTap{}
+	var logOut io.Writer = tap
+	if *verbose {
+		logOut = io.MultiWriter(tap, out)
+	}
+	stack, err := startSelf(ctx, selfOptions{OpenAI: faults, Claude: faults, Log: logOut, Config: func(openaiAddr, claudeAddr string) string {
+		return fmt.Sprintf(`{
 		"routing": {"breaker_failures": 3, "breaker_open_for": %q, "backoff_initial": "10ms", "backoff_max": "50ms"},
 		"providers": [
 			{"name": "mock-openai", "base_url": "http://%s/v1", "request_timeout": "10s", "stream_idle_timeout": "10s"},
@@ -71,48 +64,18 @@ func demoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			{"name": "trial", "models": ["cheap"], "limits": {"requests_per_minute": 3}, "keys": [{"id": "demo-trial", "sha256": %q}]},
 			{"name": "capped", "models": ["cheap"], "limits": {"budget_usd": 0.00005}, "keys": [{"id": "demo-capped", "sha256": %q}]}
 		]
-	}`, demoOpenFor.String(), lnOpenAI.Addr(), lnClaude.Addr(), gateway.HashKey(demoKey), gateway.HashKey("lgw-demo-intern-key"),
-		gateway.HashKey(demoTrialKey), gateway.HashKey(demoCappedKey))))
+	}`, demoOpenFor.String(), openaiAddr, claudeAddr, gateway.HashKey(demoKey), gateway.HashKey("lgw-demo-intern-key"),
+			gateway.HashKey(demoTrialKey), gateway.HashKey(demoCappedKey))
+	}})
 	if err != nil {
 		fmt.Fprintln(stderr, "demo:", err)
 		return 1
 	}
-	providers, err := provider.Build(cfg.Providers, func(string) string { return "" })
-	if err != nil {
-		fmt.Fprintln(stderr, "demo:", err)
-		return 1
-	}
+	defer stack.Stop()
 
-	// The access log is written from the gateway's goroutines while this one prints the walk-through, so both go
-	// through one lock. The demo also reads each request's route back out of its log line.
-	tap := &logTap{}
-	var logOut io.Writer = tap
-	if *verbose {
-		logOut = io.MultiWriter(tap, out)
-	}
-	gw, err := gateway.New(cfg, providers, slog.New(slog.NewJSONHandler(logOut, nil)))
-	if err != nil {
-		fmt.Fprintln(stderr, "demo:", err)
-		return 1
-	}
-
-	done := make(chan struct{}, 3)
-	for _, s := range []struct {
-		ln net.Listener
-		h  http.Handler
-	}{{lnOpenAI, openai}, {lnClaude, claude}, {lnGateway, gw}} {
-		go func() { _ = httpserve.Serve(ctx, s.ln, s.h, time.Second); done <- struct{}{} }()
-	}
-	defer func() {
-		stop()
-		for i := 0; i < 3; i++ {
-			<-done
-		}
-	}()
-
-	d := &demo{base: "http://" + lnGateway.Addr().String(), out: out, ctx: ctx, tap: tap, gw: gw, openai: openai, claude: claude}
+	d := &demo{base: "http://" + stack.GatewayAddr, out: out, ctx: ctx, tap: tap, gw: stack.Gateway, openai: stack.OpenAI, claude: stack.Claude}
 	fmt.Fprintf(out, "llm-gateway demo: two mock providers and the gateway, all running in this process\n")
-	fmt.Fprintf(out, "gateway %s, mock-openai %s, mock-anthropic %s (no key, no account, no network)\n\n", d.base, lnOpenAI.Addr(), lnClaude.Addr())
+	fmt.Fprintf(out, "gateway %s, mock-openai %s, mock-anthropic %s (no key, no account, no network)\n\n", d.base, stack.OpenAIAddr, stack.ClaudeAddr)
 	if !d.run() {
 		return 1
 	}

@@ -2,7 +2,7 @@
 
 One OpenAI-compatible endpoint in front of several LLM providers. When a provider fails, the request moves to the next one in the chain. Teams get their own keys, model lists, rate limits and dollar budgets, streamed answers are relayed chunk by chunk, and every request leaves a log line, metrics and a trace. It is a demo project: everything runs against built-in mock providers, so it needs no account, no API key and no money.
 
-Status: milestone 4 of 5. A load demo that kills a provider on the dashboard, with the gateway's own overhead measured, is the last one on the [roadmap](docs/roadmap.md).
+Status: all five milestones of the [roadmap](docs/roadmap.md) are done. Under load, with the first provider taken down for a third of the run, every request was still answered; the gateway adds about 0.3 to 0.4 ms at p50 and about 1 ms at p99 over a call straight to the provider, on a laptop over loopback ([performance.md](docs/performance.md)).
 
 ## Why it is built this way
 
@@ -15,6 +15,7 @@ Status: milestone 4 of 5. A load demo that kills a provider on the dashboard, wi
 | Retry some failures, move on from others, return the client's own mistakes | [Decision 0007](docs/decisions/0007-retry-and-failover-policy.md) |
 | A circuit breaker and a retry budget per provider | A dead provider costs one fast refusal, and retries cannot become a storm. [0008](docs/decisions/0008-circuit-breaker.md), [0009](docs/decisions/0009-retry-budget.md) |
 | Metrics on their own listener, with labels clients cannot grow; traces with a span per try and none of the content | [0014](docs/decisions/0014-metrics-and-their-labels.md), [0015](docs/decisions/0015-traces-with-opentelemetry.md) |
+| Load that keeps its schedule, and overhead measured as a difference from a direct call | A closed loop hides stalls, and a bare number hides the noise. [Decision 0016](docs/decisions/0016-open-loop-load-and-overhead-by-difference.md) |
 | Reserve an estimate, then settle to the real count | A limit only holds under concurrency if it is charged before the answer exists. [Decision 0011](docs/decisions/0011-reserve-then-settle.md) |
 | Redis for limits shared between instances, and the operator picks what happens when it is down | [0012](docs/decisions/0012-redis-for-shared-limits.md), [0013](docs/decisions/0013-when-the-limit-store-is-down.md) |
 
@@ -55,6 +56,9 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 | Add a fallback, change the retry policy or give a team limits | [docs/configuration.md](docs/configuration.md) |
 | Point a model at Ollama | A provider with `base_url` `http://127.0.0.1:11434/v1`, see [examples/gateway.json](examples/gateway.json) |
 | See the dashboard (needs Docker) | `make stack-up`, `make traffic`, then <http://127.0.0.1:3000>, see [docs/observability.md](docs/observability.md) |
+| Send load, take a provider down and up, and read the success rate | `make loadtest` (output in [docs/performance.md](docs/performance.md)) |
+| Measure what the gateway adds to a request | `make bench` |
+| Do the outage under load on the dashboard (needs Docker) | `make stack-up`, then `make failover`, with <http://127.0.0.1:3000> open |
 | Run every check CI runs | `make check` |
 
 ## Docs
@@ -63,6 +67,7 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 |---|---|
 | [docs/routing.md](docs/routing.md) | What is retried, what fails over, the breaker, the budget, streams |
 | [docs/observability.md](docs/observability.md) | Metrics, traces, the compose stack and the dashboard |
+| [docs/performance.md](docs/performance.md) | An outage under load, what the gateway adds to a request at p50 and p99, how it was measured and what was not |
 | [docs/limits.md](docs/limits.md) | Requests, tokens and dollars per team, how they are reserved and settled, Redis, and what happens when it is down |
 | [docs/architecture.md](docs/architecture.md) | Request flow, packages, streaming, error mapping, the access log |
 | [docs/configuration.md](docs/configuration.md) | Every setting |
@@ -75,4 +80,4 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 
 ## Honest status
 
-All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes, runs two gateways against a real Redis to check that they share a limit and survive losing it, and brings up the whole compose stack and checks Prometheus, Grafana and Tempo from outside. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** The Anthropic translation does not cover tool calls yet: those requests need an OpenAI-protocol provider in the chain.
+All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes, runs two gateways against a real Redis to check that they share a limit and survive losing it, takes a provider down under load and checks the success rate it measures, and brings up the whole compose stack and checks Prometheus, Grafana and Tempo from outside, including that the dashboard's own success-rate query held through an outage. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** The Anthropic translation does not cover tool calls yet: those requests need an OpenAI-protocol provider in the chain.

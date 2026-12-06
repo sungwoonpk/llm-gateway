@@ -34,7 +34,7 @@ A refused request never reaches a provider. The tests count the provider's reque
 
 | Package | Job |
 |---|---|
-| `cmd/llm-gateway` | The command line: `serve`, `mock`, `keygen`, `demo`. |
+| `cmd/llm-gateway` | The command line: `serve`, `mock`, `keygen`, `demo`, `loadtest`, `bench`. `selfstack.go` starts the in-process topology (two mocks and a gateway) that `demo`, `loadtest` and `bench` share. |
 | `internal/chat` | The types everything agrees on: `Request`, `Provider`, `Stream`, `Chunk`, `UpstreamError`. No I/O. |
 | `internal/config` | Strict JSON loading, defaults, and validation that reports every problem at once. |
 | `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. |
@@ -43,6 +43,7 @@ A refused request never reaches a provider. The tests count the provider's reque
 | `internal/metrics` | The Prometheus collectors and what they are labelled with. See [observability.md](observability.md). |
 | `internal/tracing` | OpenTelemetry setup: an OTLP/HTTP exporter, the sampler. The spans themselves are made in `internal/gateway/telemetry.go`, which is also the router's observer. |
 | `internal/provider` | Adapters. `openai.go` speaks the OpenAI protocol (also Ollama), `anthropic.go` the Anthropic Messages API with a translation layer. `upstream.go` and `sse.go` are what they share. `build.go` creates them from the configuration. |
+| `internal/loadgen` | The open-loop load generator and its statistics: exact percentiles, a timeline, phases cut at timed events. See [performance.md](performance.md) and [decision 0016](decisions/0016-open-loop-load-and-overhead-by-difference.md). |
 | `internal/mock` | A provider stand-in with fault injection, speaking both protocols, see [mock-provider.md](mock-provider.md). |
 | `internal/httpserve` | Serve until a context ends, then drain gracefully. |
 

@@ -239,6 +239,32 @@ jobs:
           [ -n "$redis" ]
           REDIS_STOP="docker stop $redis" REDIS_START="docker start $redis" sh scripts/two-instances.sh
 
+  load:
+    name: Load test and overhead measurement
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - run: go build -o llm-gateway ./cmd/llm-gateway
+      - name: A provider goes down under load and the success rate holds
+        run: |
+          ./llm-gateway loadtest -self -rate 50 -duration 15s -min-success 0.99 | tee loadtest.txt
+          # -min-success has already failed the step if any phase fell below 99%. These check that the phases are the
+          # ones the test claims: the first provider answers, then the second does, then the first again.
+          grep -E "^start +[0-9.]+s-[0-9.]+s +[0-9]+ +[0-9.]+% .*mock-openai [0-9]+$" loadtest.txt
+          grep -E "^provider down .*mock-anthropic [0-9]+" loadtest.txt
+          grep -E "^provider back .*mock-openai [0-9]+" loadtest.txt
+      - name: The same with streamed answers
+        run: ./llm-gateway loadtest -self -stream -rate 50 -duration 15s -min-success 0.99 -no-timeline
+      - name: Measure what the gateway adds
+        # The limit is far above what a gateway should add. It is there to catch something broken, not to grade a
+        # shared runner: the real numbers are in docs/performance.md.
+        run: ./llm-gateway bench -quick -max-overhead-p99 50ms | tee bench.txt
+
   compose:
     name: The compose stack works end to end
     runs-on: ubuntu-latest
@@ -249,11 +275,21 @@ jobs:
         run: docker compose -f examples/compose/compose.yaml config -q
       - name: Start the stack
         run: docker compose -f examples/compose/compose.yaml up -d --build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - run: go build -o bin/llm-gateway ./cmd/llm-gateway
+      # First, while nothing else has sent traffic: the counters start from zero and the dashboard's window is empty.
+      - name: A provider goes down under load and the dashboard shows the success rate holding
+        run: sh scripts/check-failover.sh 45
       - name: Gateway, Prometheus, Grafana and Tempo, checked from outside
         run: sh scripts/check-stack.sh
       - name: Logs on failure
         if: failure()
-        run: docker compose -f examples/compose/compose.yaml logs --no-color --tail 80
+        run: |
+          cat range.json 2>/dev/null || true
+          docker compose -f examples/compose/compose.yaml logs --no-color --tail 80
       - name: Stop the stack
         if: always()
         run: docker compose -f examples/compose/compose.yaml down -v

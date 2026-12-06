@@ -26,6 +26,8 @@ curl -X PUT 127.0.0.1:9001/__mock/faults -d '{"error_rate":1,"error_status":503}
 curl -X PUT 127.0.0.1:9001/__mock/faults -d '{}'
 ```
 
+To do the same under load, with the success rate and the latency measured from the outside, run `make failover` (it sends 20 requests a second for 90 seconds, takes the first provider down for the middle third and brings it back) and keep the dashboard open: "Answered successfully" stays near 100%, "Answers by provider" moves to the second provider, "Circuit breaker state" opens and closes. The same run is a check in CI, see [performance.md](performance.md).
+
 Every request has an `X-Trace-Id` response header. Paste it into Grafana, in Explore with the Tempo datasource, to see the trace of that request.
 
 The keys of the demo are `lgw-compose-demo-key` (team search, 6000 requests a minute) and `lgw-compose-interns-key` (team interns, 20 requests a minute and a budget of five cents a day, so it hits both limits). They are published here and in the script, so they are not secrets, and the stack listens on 127.0.0.1 only.

@@ -4,3 +4,4 @@ cover.out
 .env
 .DS_Store
 /llm-gateway
+/range.json

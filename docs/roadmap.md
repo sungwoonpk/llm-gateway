@@ -6,7 +6,7 @@
 | 2 | Fallback routing: a provider chain per model alias, retries with backoff and jitter, circuit breaker, retry budget, an Anthropic adapter with format translation, the streaming rule (fall back only before the first chunk) | done |
 | 3 | Rate limits and budgets: token buckets for requests and tokens per minute, reserve an estimate then settle on the real count, per-team dollar budgets, a memory store and a Redis store, a policy for when Redis is down, two instances sharing a limit | done |
 | 4 | Observability: OpenTelemetry traces, Prometheus metrics, a Grafana dashboard provisioned from files, one docker compose for the whole stack | done |
-| 5 | Demo and measurements: one command that sends load, kills a provider and shows the success rate holding on the dashboard; the gateway's own overhead measured at p50 and p99 | |
+| 5 | Demo and measurements: one command that sends load, kills a provider and shows the success rate holding on the dashboard; the gateway's own overhead measured at p50 and p99 | done |
 
 ## What is not there yet
 
@@ -15,9 +15,12 @@
 - No alert rules and no recording rules: the dashboard is for looking, and nothing pages anyone. Traces are not sampled by anything smarter than a ratio (no keeping all failed requests).
 - The Anthropic adapter does not translate tool calls, JSON mode or several choices. Those requests are served by an OpenAI-protocol provider in the chain, or answered with a 400 when none can. See [anthropic-translation.md](anthropic-translation.md).
 - The circuit breaker counts failures in a row, not a rate over a window, and the retry budget is kept per process. The limits, by contrast, can be shared between instances through Redis.
+- The circuit breaker counts failed calls, not slow ones, and there is one timeout for the whole request, not one for the first byte. A provider that hangs instead of failing is therefore noticed only after `request_timeout`, and every request sent in that time waits for it ([performance.md](performance.md#when-the-provider-hangs-instead-of-failing)).
 - Keys and configuration are read once at start-up.
 - Plain HTTP only. Put a proxy in front for TLS.
 
 ## Not verified against real services
+
+The overhead figures in [performance.md](performance.md) are from one laptop with the load generator, the gateway and the mocks sharing it, over loopback, with the in-memory limit store. `scripts/check-failover.sh` runs against the compose stack only in CI; it was rehearsed here against real gateway and mock processes and a stand-in for Prometheus and Grafana.
 
 Nothing here has run against OpenAI, Anthropic or a real Ollama server, nor with a Collector, Jaeger or a hosted trace backend (only Tempo, see [observability.md](observability.md#not-verified)), and the Redis store has only run against a single plain Redis 7, never a managed one, a cluster or TLS, see [limits.md](limits.md#not-verified). Everything is tested against the mock, which for the Anthropic protocol is deliberately strict. See [decision 0003](decisions/0003-mock-first-no-paid-services.md) and [decision 0010](decisions/0010-anthropic-translation-scope.md). An optional manual check against a local Ollama, which is free, is possible once it is installed: add a provider with `base_url` `http://127.0.0.1:11434/v1` and a model alias for a model that has been pulled.
