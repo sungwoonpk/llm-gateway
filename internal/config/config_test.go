@@ -248,3 +248,95 @@ func TestChainsAreValidated(t *testing.T) {
 		t.Fatalf("the same provider with a different model is a legitimate chain: %v", err)
 	}
 }
+
+func withTeamLimits(limits, price string) string {
+	body := strings.Replace(valid(), `"keys"`, `"limits": `+limits+`, "keys"`, 1)
+	if price != "" {
+		body = strings.Replace(body, `"model": "m"`, `"model": "m", "price": `+price, 1)
+	}
+	return body
+}
+
+func TestLimiterDefaults(t *testing.T) {
+	c, err := Parse([]byte(valid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := c.Limiter
+	if l.Redis != nil || l.OnRedisError != "local" || l.RetryRedisAfter.Duration != 2*time.Second || l.DefaultMaxOutputTokens != 1024 {
+		t.Fatalf("%+v", l)
+	}
+	if c.Teams[0].Limits != nil {
+		t.Fatal("a team without limits should have none")
+	}
+}
+
+func TestRedisSettings(t *testing.T) {
+	body := strings.Replace(valid(), `"providers"`, `"limiter": {"redis": {"addr": "redis:6379", "password_env": "REDIS_PASSWORD"}, "on_redis_error": "deny", "retry_redis_after": "5s"}, "providers"`, 1)
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Limiter.Redis
+	if r == nil || r.Addr != "redis:6379" || r.KeyPrefix != "llm-gateway" || r.Timeout.Duration != 50*time.Millisecond || r.PasswordEnv != "REDIS_PASSWORD" {
+		t.Fatalf("%+v", r)
+	}
+	if c.Limiter.OnRedisError != "deny" || c.Limiter.RetryRedisAfter.Duration != 5*time.Second {
+		t.Fatalf("%+v", c.Limiter)
+	}
+}
+
+func TestTeamLimits(t *testing.T) {
+	body := withTeamLimits(`{"requests_per_minute": 60, "tokens_per_minute": 20000, "budget_usd": 5}`,
+		`{"input_per_million_usd": 0.15, "output_per_million_usd": 0.6}`)
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := c.Teams[0].Limits
+	if l.RequestsPerMinute != 60 || l.TokensPerMinute != 20000 || l.BudgetUSD != 5 || l.BudgetPeriod != "day" {
+		t.Fatalf("%+v", l)
+	}
+	if p := c.Models[0].Targets[0].Price; p == nil || p.InputPerMillion != 0.15 || p.OutputPerMillion != 0.6 {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestLimitSettingsAreValidated(t *testing.T) {
+	price := `{"input_per_million_usd": 1, "output_per_million_usd": 2}`
+	for name, tc := range map[string]struct{ body, want string }{
+		"bad redis policy":     {strings.Replace(valid(), `"providers"`, `"limiter": {"on_redis_error": "shrug"}, "providers"`, 1), "on_redis_error"},
+		"redis without port":   {strings.Replace(valid(), `"providers"`, `"limiter": {"redis": {"addr": "localhost"}}, "providers"`, 1), "host:port"},
+		"negative redis db":    {strings.Replace(valid(), `"providers"`, `"limiter": {"redis": {"addr": "h:1", "db": -1}}, "providers"`, 1), "db must not"},
+		"negative limit":       {withTeamLimits(`{"requests_per_minute": -1}`, ""), "must not be negative"},
+		"unknown period":       {withTeamLimits(`{"budget_usd": 1, "budget_period": "week"}`, price), `"day" or "month"`},
+		"period without sum":   {withTeamLimits(`{"budget_period": "month"}`, ""), "budget_usd is not"},
+		"budget without price": {withTeamLimits(`{"budget_usd": 1}`, ""), "needs a price"},
+		"negative price":       {withTeamLimits(`{"budget_usd": 1}`, `{"input_per_million_usd": -1, "output_per_million_usd": 2}`), "prices must not be negative"},
+		"unknown limit field":  {withTeamLimits(`{"rpm": 5}`, ""), "unknown field"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestOnlyTheModelsATeamCanReachNeedPrices(t *testing.T) {
+	body := `{
+	  "providers": [{"name": "p1", "base_url": "http://127.0.0.1:9001/v1"}],
+	  "models": [
+	    {"alias": "cheap", "targets": [{"provider": "p1", "model": "m", "price": {"input_per_million_usd": 1, "output_per_million_usd": 2}}]},
+	    {"alias": "other", "targets": [{"provider": "p1", "model": "n"}]}
+	  ],
+	  "teams": [{"name": "t1", "models": ["cheap"], "limits": {"budget_usd": 1}, "keys": [{"id": "k1", "sha256": "` + hashA + `"}]}]
+	}`
+	if _, err := Parse([]byte(body)); err != nil {
+		t.Fatalf("the model without a price is not reachable by this team: %v", err)
+	}
+	all := strings.Replace(body, `"models": ["cheap"], `, "", 1)
+	if _, err := Parse([]byte(all)); err == nil || !strings.Contains(err.Error(), `model "other"`) {
+		t.Fatalf("a team that can use every model needs every price: %v", err)
+	}
+}
