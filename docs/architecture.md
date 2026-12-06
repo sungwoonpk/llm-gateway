@@ -6,7 +6,7 @@
 client
   |  POST /v1/chat/completions   Authorization: Bearer <team key>
   v
-gateway.ServeHTTP            request id, access log (one line when the request ends)
+gateway.ServeHTTP            request id, trace span, access log, metrics (when the request ends)
   |
   |-- authenticate           sha256(key) -> team and key id          401 invalid_api_key
   |-- read body              capped at max_body_bytes                413 request_too_large
@@ -40,11 +40,13 @@ A refused request never reaches a provider. The tests count the provider's reque
 | `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. |
 | `internal/router` | The policy: which provider answers, retries and backoff, the circuit breaker and the retry budget per provider. See [routing.md](routing.md). |
 | `internal/limiter` | The per-team requests, tokens and dollars: token buckets, budgets, the reservation and its settlement, a memory store and a Redis store behind one interface, and what to do when the store is down. See [limits.md](limits.md). |
+| `internal/metrics` | The Prometheus collectors and what they are labelled with. See [observability.md](observability.md). |
+| `internal/tracing` | OpenTelemetry setup: an OTLP/HTTP exporter, the sampler. The spans themselves are made in `internal/gateway/telemetry.go`, which is also the router's observer. |
 | `internal/provider` | Adapters. `openai.go` speaks the OpenAI protocol (also Ollama), `anthropic.go` the Anthropic Messages API with a translation layer. `upstream.go` and `sse.go` are what they share. `build.go` creates them from the configuration. |
 | `internal/mock` | A provider stand-in with fault injection, speaking both protocols, see [mock-provider.md](mock-provider.md). |
 | `internal/httpserve` | Serve until a context ends, then drain gracefully. |
 
-The dependency direction is one way: `gateway` depends on `router`, `limiter` and `chat`, `router` and `provider` both depend on `chat`, and nothing depends on `gateway`. The router does not know what a provider is beyond the `chat.Provider` interface, so a new provider is a new file that implements it. Adding a provider with a different wire format means writing the translation in that file and a decoder for its stream events; the framing, the idle limit and the "ended before it said it was done" rule are shared (`sse.go`).
+The dependency direction is one way: `gateway` depends on `router`, `limiter`, `metrics` and `chat`, `router` and `provider` both depend on `chat`, and nothing depends on `gateway`. The router does not know what a provider is beyond the `chat.Provider` interface, so a new provider is a new file that implements it. Adding a provider with a different wire format means writing the translation in that file and a decoder for its stream events; the framing, the idle limit and the "ended before it said it was done" rule are shared (`sse.go`).
 
 ## Requests are rewritten, not rebuilt
 

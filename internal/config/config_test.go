@@ -340,3 +340,53 @@ func TestOnlyTheModelsATeamCanReachNeedPrices(t *testing.T) {
 		t.Fatalf("a team that can use every model needs every price: %v", err)
 	}
 }
+
+func withObservability(block string) string {
+	return strings.Replace(valid(), `"providers"`, `"observability": `+block+`, "providers"`, 1)
+}
+
+func TestObservabilityIsOffByDefault(t *testing.T) {
+	c, err := Parse([]byte(valid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Observability.MetricsListen != "" || c.Observability.Tracing != nil {
+		t.Fatalf("%+v", c.Observability)
+	}
+}
+
+func TestObservabilitySettings(t *testing.T) {
+	c, err := Parse([]byte(withObservability(`{"metrics_listen": "0.0.0.0:9464", "tracing": {"otlp_endpoint": "http://tempo:4318"}}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := c.Observability
+	if o.MetricsListen != "0.0.0.0:9464" || o.Tracing.OTLPEndpoint != "http://tempo:4318" || o.Tracing.ServiceName != "llm-gateway" || *o.Tracing.SampleRatio != 1 {
+		t.Fatalf("%+v %+v", o, o.Tracing)
+	}
+	c, err = Parse([]byte(withObservability(`{"tracing": {"otlp_endpoint": "https://otel.example:4318", "service_name": "gw-eu", "sample_ratio": 0}}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := c.Observability.Tracing.SampleRatio; r == nil || *r != 0 || c.Observability.Tracing.ServiceName != "gw-eu" {
+		t.Fatalf("a ratio of zero is a real setting and must not become the default: %+v", c.Observability.Tracing)
+	}
+}
+
+func TestObservabilityIsValidated(t *testing.T) {
+	for name, tc := range map[string]struct{ body, want string }{
+		"metrics without port":  {withObservability(`{"metrics_listen": "localhost"}`), "host:port"},
+		"metrics on the api":    {strings.Replace(withObservability(`{"metrics_listen": "127.0.0.1:8080"}`), `"observability"`, `"listen": "127.0.0.1:8080", "observability"`, 1), "not for clients"},
+		"endpoint not a url":    {withObservability(`{"tracing": {"otlp_endpoint": "tempo:4318"}}`), "http or https URL"},
+		"endpoint missing":      {withObservability(`{"tracing": {}}`), "http or https URL"},
+		"ratio above one":       {withObservability(`{"tracing": {"otlp_endpoint": "http://t:1", "sample_ratio": 1.5}}`), "between 0 and 1"},
+		"ratio below zero":      {withObservability(`{"tracing": {"otlp_endpoint": "http://t:1", "sample_ratio": -0.1}}`), "between 0 and 1"},
+		"unknown tracing field": {withObservability(`{"tracing": {"otlp_endpoint": "http://t:1", "grpc": true}}`), "unknown field"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

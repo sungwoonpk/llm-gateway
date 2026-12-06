@@ -1,0 +1,71 @@
+# The gateway, two mock providers, Redis, Prometheus, Tempo and Grafana, wired together. Everything is local and free:
+# no account, no API key. Ports are published on 127.0.0.1 only.
+#
+#   docker compose -f examples/compose/compose.yaml up -d --build
+#   open http://127.0.0.1:3000   (Grafana, dashboard "LLM Gateway")
+name: llm-gateway
+
+x-gateway-image: &gateway-image
+  image: llm-gateway:compose
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+
+services:
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  mock-openai:
+    <<: *gateway-image
+    command: ["mock", "-addr", "0.0.0.0:9001", "-name", "mock-openai", "-faults", '{"latency_ms":120,"jitter_ms":80,"chunk_delay_ms":15}']
+    ports: ["127.0.0.1:9001:9001"]
+
+  mock-anthropic:
+    <<: *gateway-image
+    command: ["mock", "-addr", "0.0.0.0:9002", "-name", "mock-anthropic", "-faults", '{"latency_ms":150,"jitter_ms":80,"chunk_delay_ms":15}']
+    ports: ["127.0.0.1:9002:9002"]
+
+  gateway:
+    <<: *gateway-image
+    command: ["serve", "-config", "/etc/llm-gateway/gateway.json"]
+    volumes:
+      - ./gateway.json:/etc/llm-gateway/gateway.json:ro
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      redis: { condition: service_healthy }
+      mock-openai: { condition: service_started }
+      mock-anthropic: { condition: service_started }
+      tempo: { condition: service_started }
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+    depends_on: [gateway]
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./tempo.yaml:/etc/tempo.yaml:ro
+    ports: ["127.0.0.1:3200:3200"]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      # A local demo: anyone on this machine may look, and the admin login is admin / admin.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/llm-gateway.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus, tempo]

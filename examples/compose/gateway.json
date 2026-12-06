@@ -1,0 +1,42 @@
+{
+  "listen": "0.0.0.0:8080",
+  "routing": { "breaker_failures": 5, "breaker_open_for": "10s", "backoff_initial": "50ms", "backoff_max": "500ms" },
+  "limiter": {
+    "redis": { "addr": "redis:6379", "key_prefix": "llm-gateway" },
+    "on_redis_error": "local"
+  },
+  "observability": {
+    "metrics_listen": "0.0.0.0:9464",
+    "tracing": { "otlp_endpoint": "http://tempo:4318", "service_name": "llm-gateway" }
+  },
+  "providers": [
+    { "name": "mock-openai", "base_url": "http://mock-openai:9001/v1", "request_timeout": "10s", "stream_idle_timeout": "10s" },
+    { "name": "mock-anthropic", "type": "anthropic", "base_url": "http://mock-anthropic:9002", "request_timeout": "10s", "stream_idle_timeout": "10s" }
+  ],
+  "models": [
+    {
+      "alias": "smart",
+      "targets": [
+        { "provider": "mock-openai", "model": "mock-large", "price": { "input_per_million_usd": 2.5, "output_per_million_usd": 10 } },
+        { "provider": "mock-anthropic", "model": "mock-claude", "price": { "input_per_million_usd": 3, "output_per_million_usd": 15 } }
+      ]
+    },
+    {
+      "alias": "cheap",
+      "targets": [{ "provider": "mock-openai", "model": "mock-small", "price": { "input_per_million_usd": 0.15, "output_per_million_usd": 0.6 } }]
+    }
+  ],
+  "teams": [
+    {
+      "name": "search",
+      "limits": { "requests_per_minute": 6000, "tokens_per_minute": 2000000 },
+      "keys": [{ "id": "compose-demo", "sha256": "0d1cef1e94de0346cf303b7a442cce0f08a688eec920687a193b757de9a9392b" }]
+    },
+    {
+      "name": "interns",
+      "models": ["cheap"],
+      "limits": { "requests_per_minute": 20, "budget_usd": 0.05 },
+      "keys": [{ "id": "compose-interns", "sha256": "37dcf8c36f894554565c147b2ef9bbf45accc09246ba670fbaedfe9e4ae47ece" }]
+    }
+  ]
+}

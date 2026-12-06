@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,7 +19,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/gateway"
 	"github.com/sungwoonpk/llm-gateway/internal/mock"
 )
@@ -105,7 +110,7 @@ func writeConfigWith(t *testing.T, upstream string, edit func(cfg map[string]any
 	return path
 }
 
-var listening = regexp.MustCompile(`"addr":"([^"]+)"`)
+var listening = regexp.MustCompile(`"msg":"listening","addr":"([^"]+)"`)
 
 func waitFor(t *testing.T, buf *syncBuffer, re *regexp.Regexp) string {
 	t.Helper()
@@ -482,5 +487,203 @@ func TestTwoInstancesShareOneBudget(t *testing.T) {
 	}
 	if together != alone {
 		t.Fatalf("one instance served %d requests and two sharing a Redis served %d, want the same", alone, together)
+	}
+}
+
+var metricsAddr = regexp.MustCompile(`"msg":"serving metrics","addr":"([^"]+)"`)
+
+func withObservability(metricsListen, otlp string) func(map[string]any) {
+	return func(cfg map[string]any) {
+		o := map[string]any{}
+		if metricsListen != "" {
+			o["metrics_listen"] = metricsListen
+		}
+		if otlp != "" {
+			o["tracing"] = map[string]any{"otlp_endpoint": otlp, "service_name": "gw-e2e"}
+		}
+		cfg["observability"] = o
+	}
+}
+
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestMetricsAreServedOnTheirOwnListener(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	path := writeConfigWith(t, up.URL, withObservability("127.0.0.1:0", ""))
+	api, logs, stop := startServe(t, path, upKey)
+	defer stop()
+	metrics := waitFor(t, logs, metricsAddr)
+
+	if code := chatOnce(t, api); code != 200 {
+		t.Fatalf("status %d", code)
+	}
+	code, page := get(t, "http://"+metrics+"/metrics")
+	if code != 200 || !strings.Contains(page, `llm_gateway_requests_total{model="smart",outcome="ok",provider="up",status="200",team="t"} 1`) {
+		t.Fatalf("%d\n%s", code, page)
+	}
+	if !strings.Contains(page, `llm_gateway_circuit_breaker_state{provider="up"} 0`) || !strings.Contains(page, "go_goroutines") {
+		t.Fatal("the breaker gauge and the runtime metrics should be there from the start")
+	}
+	// Clients of the API must not be able to read the page, and the metrics listener serves nothing else.
+	if code, _ := get(t, "http://"+api+"/metrics"); code != 404 {
+		t.Fatalf("the API listener answered /metrics with %d", code)
+	}
+	if code, _ := get(t, "http://"+metrics+"/v1/models"); code != 404 {
+		t.Fatalf("the metrics listener answered /v1/models with %d", code)
+	}
+}
+
+func TestTheGatewayWithoutObservabilityServesNoMetrics(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	_, logs, stop := startServe(t, writeConfig(t, up.URL), upKey)
+	defer stop()
+	if strings.Contains(logs.String(), "serving metrics") || strings.Contains(logs.String(), "exporting traces") {
+		t.Fatalf("telemetry should be off by default:\n%s", logs.String())
+	}
+}
+
+func TestSpansAreSentToTheEndpointAndFlushedOnShutdown(t *testing.T) {
+	var mu sync.Mutex
+	var names []string
+	otlp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var msg collector.ExportTraceServiceRequest
+		if r.URL.Path == "/v1/traces" && proto.Unmarshal(b, &msg) == nil {
+			mu.Lock()
+			for _, rs := range msg.ResourceSpans {
+				for _, ss := range rs.ScopeSpans {
+					for _, s := range ss.Spans {
+						names = append(names, s.Name)
+					}
+				}
+			}
+			mu.Unlock()
+		}
+	}))
+	defer otlp.Close()
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+	path := writeConfigWith(t, up.URL, withObservability("", otlp.URL))
+	api, logs, stop := startServe(t, path, upKey)
+	if code := chatOnce(t, api); code != 200 {
+		t.Fatalf("status %d", code)
+	}
+	stop() // the batch has not been sent yet, because the batch timeout is a second: shutdown must send it
+	mu.Lock()
+	defer mu.Unlock()
+	got := strings.Join(names, ", ")
+	if !strings.Contains(got, "POST /v1/chat/completions") || !strings.Contains(got, "provider.call up") {
+		t.Fatalf("spans received: %q\n%s", got, logs.String())
+	}
+	if !strings.Contains(logs.String(), `"endpoint":"`+otlp.URL+`"`) {
+		t.Fatalf("the endpoint should be in the start-up log:\n%s", logs.String())
+	}
+}
+
+func TestAMetricsPortThatIsTakenStopsStartUp(t *testing.T) {
+	up := httptest.NewServer(http.NotFoundHandler())
+	defer up.Close()
+	taken := httptest.NewServer(http.NotFoundHandler())
+	defer taken.Close()
+	path := writeConfigWith(t, up.URL, withObservability(strings.TrimPrefix(taken.URL, "http://"), ""))
+	var errOut bytes.Buffer
+	if code := run(context.Background(), []string{"serve", "-config", path}, upKey, io.Discard, &errOut); code != 1 || !strings.Contains(errOut.String(), "address already in use") {
+		t.Fatalf("%d %q", code, errOut.String())
+	}
+}
+
+func TestTheComposeExampleHangsTogether(t *testing.T) {
+	dir := "../../examples/compose"
+	cfg, err := config.Load(dir + "/gateway.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(dir + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// The demo keys are published in the script and the README, so the hashes in the configuration must be theirs.
+	traffic, _ := os.ReadFile("../../scripts/send-traffic.sh")
+	for _, tc := range []struct{ team, key string }{{"search", "lgw-compose-demo-key"}, {"interns", "lgw-compose-interns-key"}} {
+		var found bool
+		for _, team := range cfg.Teams {
+			if team.Name == tc.team && team.Keys[0].SHA256 == gateway.HashKey(tc.key) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("team %s does not have the key %s", tc.team, tc.key)
+		}
+		if !strings.Contains(string(traffic), tc.key) {
+			t.Errorf("scripts/send-traffic.sh does not use %s", tc.key)
+		}
+	}
+	// Prometheus must scrape the port the gateway serves metrics on, and the gateway must send spans to the port
+	// Tempo receives them on, under the names compose gives the services.
+	_, metricsPort, _ := net.SplitHostPort(cfg.Observability.MetricsListen)
+	if !strings.Contains(read("prometheus.yml"), "gateway:"+metricsPort) {
+		t.Errorf("prometheus.yml does not scrape gateway:%s", metricsPort)
+	}
+	u, _ := url.Parse(cfg.Observability.Tracing.OTLPEndpoint)
+	if u.Hostname() != "tempo" || !strings.Contains(read("tempo.yaml"), "0.0.0.0:"+u.Port()) {
+		t.Errorf("the gateway sends spans to %s, which Tempo does not receive on", u.Host)
+	}
+	compose := read("compose.yaml")
+	for _, want := range []string{"redis:", "tempo:", "prometheus:", "grafana:", "mock-openai:", "mock-anthropic:", "gateway:"} {
+		if !strings.Contains(compose, "\n  "+want) {
+			t.Errorf("compose.yaml has no service %s", want)
+		}
+	}
+	if cfg.Limiter.Redis == nil || cfg.Limiter.Redis.Addr != "redis:6379" {
+		t.Errorf("the limiter should use the redis service: %+v", cfg.Limiter.Redis)
+	}
+	for _, p := range cfg.Providers {
+		if !strings.Contains(compose, strings.TrimPrefix(strings.SplitN(p.BaseURL, "/v1", 2)[0], "http://")[len(p.Name):]) {
+			t.Errorf("provider %s at %s: its port is not in compose.yaml", p.Name, p.BaseURL)
+		}
+	}
+	for _, f := range []string{"grafana/provisioning/datasources/datasources.yml", "grafana/provisioning/dashboards/dashboards.yml"} {
+		if !strings.Contains(read(f), "apiVersion: 1") {
+			t.Errorf("%s is not a Grafana provisioning file", f)
+		}
+	}
+	if !strings.Contains(read("grafana/provisioning/datasources/datasources.yml"), "uid: prometheus") {
+		t.Error("the dashboard refers to a datasource with the uid prometheus")
+	}
+}
+
+func TestAnUnreachableCollectorIsReportedOnceInTheGatewaysOwnLog(t *testing.T) {
+	var out bytes.Buffer
+	log, _ := newLogger(&out, "info")
+	handle := rateLimitedErrors(log, time.Hour)
+	for range 50 {
+		handle(io.ErrUnexpectedEOF)
+	}
+	if n := strings.Count(out.String(), "trace export failed"); n != 1 {
+		t.Fatalf("%d lines for 50 errors:\n%s", n, out.String())
+	}
+	if !strings.HasPrefix(strings.TrimSpace(out.String()), "{") {
+		t.Fatalf("not JSON: %s", out.String())
+	}
+	out.Reset()
+	handle = rateLimitedErrors(log, 0)
+	handle(io.ErrUnexpectedEOF)
+	handle(io.ErrUnexpectedEOF)
+	if n := strings.Count(out.String(), "trace export failed"); n != 2 {
+		t.Fatalf("with no interval every error should be logged, got %d", n)
 	}
 }

@@ -29,14 +29,15 @@ type limitedGateway struct {
 	clock *testClock
 }
 
-func newLimited(t *testing.T, teamLimits string, lm *limiter.Limiter, faults mock.Faults, clock *testClock) *limitedGateway {
+func newLimited(t *testing.T, teamLimits string, lm *limiter.Limiter, faults mock.Faults, clock *testClock, setup ...func(*Gateway)) *limitedGateway {
 	t.Helper()
 	price := `"price": {"input_per_million_usd": 100, "output_per_million_usd": 200}`
 	return newLimitedModels(t, `[{"alias": "smart", "targets": [{"provider": "mock1", "model": "upstream-large", `+price+`}]}]`,
-		teamLimits, lm, faults, clock)
+		teamLimits, lm, faults, clock, setup...)
 }
 
-func newLimitedModels(t *testing.T, models, teamLimits string, lm *limiter.Limiter, faults mock.Faults, clock *testClock) *limitedGateway {
+// newLimitedModels builds the gateway and, before it serves anything, lets each setup function change it.
+func newLimitedModels(t *testing.T, models, teamLimits string, lm *limiter.Limiter, faults mock.Faults, clock *testClock, setup ...func(*Gateway)) *limitedGateway {
 	t.Helper()
 	m := mock.New(mock.Options{Name: "mock1", Faults: faults})
 	up := httptest.NewServer(m)
@@ -66,6 +67,9 @@ func newLimitedModels(t *testing.T, models, teamLimits string, lm *limiter.Limit
 		lm = limiter.New(limiter.Options{Now: clock.Now, Log: slog.New(slog.NewJSONHandler(logs, nil))})
 	}
 	gw.SetLimiter(lm)
+	for _, f := range setup {
+		f(gw)
+	}
 	srv := httptest.NewServer(gw)
 	t.Cleanup(srv.Close)
 	return &limitedGateway{harness: &harness{t: t, gw: srv, gateway: gw, mock: m, logs: logs}, clock: clock}
@@ -441,4 +445,8 @@ func TestTheAnsweringTargetsOwnPriceIsWhatIsCharged(t *testing.T) {
 	if got := resp.Header.Get("X-Budget-Remaining-Usd"); got != fmt.Sprintf("%.6f", float64(want)/1e6) {
 		t.Fatalf("remaining %q, want %.6f (charged at the answering target's price)", got, float64(want)/1e6)
 	}
+}
+
+func newBrokenLimiter(clock *testClock) *limiter.Limiter {
+	return limiter.New(limiter.Options{Store: &brokenStore{}, Policy: limiter.PolicyLocal, Now: clock.Now})
 }

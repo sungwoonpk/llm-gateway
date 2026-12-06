@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
 )
 
@@ -66,6 +68,9 @@ func (u *upstream) post(ctx context.Context, url string, header map[string]strin
 	if stream {
 		hr.Header.Set("Accept", "text/event-stream")
 	}
+	// The provider's own trace, if it keeps one, can then join the gateway's. Nothing is added when the request is not
+	// being traced.
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(hr.Header))
 	for k, v := range header {
 		hr.Header.Set(k, v)
 	}

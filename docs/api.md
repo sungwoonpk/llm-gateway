@@ -21,6 +21,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | Header | Meaning |
 |---|---|
 | `X-Request-Id` | The caller's own `X-Request-Id` when it is at most 64 characters of letters, digits, `-`, `_` and `.`, otherwise a generated `req_...`. Matches the access log line. |
+| `X-Trace-Id` | On a chat request, when tracing is on: the id of its trace, the caller's own when the request carried a `traceparent`. Look it up in the trace backend. |
 | `X-Gateway-Provider` | The provider that answered. With a fallback chain, this is how to tell the first provider from a fallback. |
 | `X-Gateway-Attempts` | How many calls were made to providers for this request, retries and failed providers included, providers skipped by an open circuit breaker not. |
 | `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, `X-RateLimit-Limit-Tokens`, `X-RateLimit-Remaining-Tokens` | Only for a team that has those limits: the limit and what is left after this request's reservation. Also on a refusal. |

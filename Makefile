@@ -1,4 +1,4 @@
-.PHONY: build test race cover lint fmt vet vuln demo check clean
+.PHONY: build test race cover lint fmt vet vuln demo check clean stack-up stack-down traffic
 
 build:
 	go build -trimpath -o bin/llm-gateway ./cmd/llm-gateway
@@ -32,6 +32,17 @@ vuln:
 
 demo: build
 	./bin/llm-gateway demo
+
+# The gateway, mocks, Redis, Prometheus, Tempo and Grafana. Grafana is at http://127.0.0.1:3000 (dashboard "LLM Gateway").
+stack-up:
+	docker compose -f examples/compose/compose.yaml up -d --build
+
+stack-down:
+	docker compose -f examples/compose/compose.yaml down -v
+
+# A minute of mixed requests to the stack, so the dashboard has something to show.
+traffic:
+	sh scripts/send-traffic.sh 60
 
 # Everything CI runs on the code, in the order it runs it.
 check: lint race vuln
