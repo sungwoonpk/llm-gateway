@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,9 +84,10 @@ func (ts *timers) fire() {
 
 // hanging is a provider whose calls wait until the test lets them end with the error (or success, when nil) it sends.
 type hanging struct {
-	name    string
-	release chan error
-	started chan struct{}
+	name      string
+	release   chan error
+	started   chan struct{}
+	cancelled atomic.Int32 // calls that ended because their context was cancelled
 }
 
 func newHanging(name string) *hanging {
@@ -102,6 +104,7 @@ func (h *hanging) Chat(ctx context.Context, _ *chat.Request, _ string) (*chat.Re
 		}
 		return &chat.Response{Body: []byte(`{"from":"` + h.name + `"}`)}, nil
 	case <-ctx.Done():
+		h.cancelled.Add(1)
 		return nil, ctx.Err()
 	}
 }
