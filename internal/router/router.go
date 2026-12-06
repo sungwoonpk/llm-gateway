@@ -128,6 +128,19 @@ type Router struct {
 	state  map[string]*providerState
 	sleep  func(context.Context, time.Duration) error
 	rand   func() float64
+	obs    Observer
+}
+
+// Observer is told about every try of a provider, so that it can time it, count it and trace it. It is how a trace gets
+// one span per attempt, and how the traceparent header reaches the provider: the context AttemptStart returns is the one
+// the call is made with.
+type Observer interface {
+	// AttemptStart is called just before a provider is called. The returned function is called once, with the outcome
+	// recorded in the access log ("ok", "http_503", "timeout", "client_gone" and so on), when the call is over. For a
+	// stream the call is over when its first chunk has arrived or it has failed.
+	AttemptStart(ctx context.Context, provider, model string) (context.Context, func(outcome string))
+	// Skipped is called when a provider was not called: "circuit_open" or "retry_budget_exhausted".
+	Skipped(ctx context.Context, provider, reason string)
 }
 
 // Option changes how a Router behaves, for tests and for observing it.
@@ -138,7 +151,11 @@ type config struct {
 	sleep    func(context.Context, time.Duration) error
 	rand     func() float64
 	onChange func(provider string, from, to State)
+	observer Observer
 }
+
+// WithObserver registers an Observer.
+func WithObserver(o Observer) Option { return func(c *config) { c.observer = o } }
 
 // WithClock replaces the clock the circuit breakers read.
 func WithClock(now func() time.Time) Option { return func(c *config) { c.now = now } }
@@ -162,7 +179,7 @@ func New(policy Policy, providers []string, opts ...Option) *Router {
 	for _, o := range opts {
 		o(c)
 	}
-	r := &Router{policy: policy, state: make(map[string]*providerState, len(providers)), sleep: c.sleep, rand: c.rand}
+	r := &Router{policy: policy, state: make(map[string]*providerState, len(providers)), sleep: c.sleep, rand: c.rand, obs: c.observer}
 	for _, name := range providers {
 		var onChange func(from, to State)
 		if c.onChange != nil {
@@ -208,7 +225,7 @@ func (r *Router) Status() map[string]ProviderStatus {
 // Chat serves a non-streamed request from the first target that can.
 func (r *Router) Chat(ctx context.Context, req *chat.Request, targets []Target) (*chat.Response, Result, error) {
 	var resp *chat.Response
-	res, err := r.run(ctx, targets, (*Breaker).Success, func(t Target) error {
+	res, err := r.run(ctx, targets, (*Breaker).Success, func(ctx context.Context, t Target) error {
 		var err error
 		resp, err = t.Provider.Chat(ctx, req, t.Model)
 		return err
@@ -225,8 +242,8 @@ func (r *Router) Chat(ctx context.Context, req *chat.Request, targets []Target) 
 // failure later in the stream is passed on, and recorded against the provider's circuit breaker.
 func (r *Router) Stream(ctx context.Context, req *chat.Request, targets []Target) (chat.Stream, Result, error) {
 	var out chat.Stream
-	res, err := r.run(ctx, targets, (*Breaker).Started, func(t Target) error {
-		st, err := t.Provider.Stream(ctx, req, t.Model)
+	res, err := r.run(ctx, targets, (*Breaker).Started, func(actx context.Context, t Target) error {
+		st, err := t.Provider.Stream(actx, req, t.Model)
 		if err != nil {
 			return err
 		}
@@ -361,7 +378,7 @@ func (r *Router) backoff(retry int) time.Duration {
 
 // run is the policy, shared by Chat and Stream. attempt makes one call to a target, and onSuccess is what the
 // breaker is told when it works: for a plain call that is a success, for a stream only that it has started.
-func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Breaker), attempt func(Target) error) (Result, error) {
+func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Breaker), attempt func(context.Context, Target) error) (Result, error) {
 	var res Result
 	ex := &ExhaustedError{}
 	total := 0
@@ -378,6 +395,7 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			}
 			if !st.breaker.Allow() {
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "circuit_open"})
+				r.skipped(ctx, t.Name, "circuit_open")
 				ex.circuitOpen = true
 				break
 			}
@@ -387,9 +405,11 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			}
 			total++
 
-			err := attempt(t)
+			actx, end := r.attemptStart(ctx, t)
+			err := attempt(actx, t)
 			if err == nil {
 				onSuccess(st.breaker)
+				end("ok")
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "ok"})
 				res.Provider, res.Model, res.Fallback = t.Name, t.Model, i > 0
 				return res, nil
@@ -397,6 +417,7 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			if ctx.Err() != nil {
 				// The client left, or its own deadline passed. That is nothing the provider did.
 				st.breaker.Ignore()
+				end("client_gone")
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "client_gone"})
 				return res, err
 			}
@@ -410,6 +431,7 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			default:
 				st.breaker.Ignore()
 			}
+			end(v.outcome)
 			res.Attempts = append(res.Attempts, Attempt{t.Name, v.outcome})
 
 			var un *chat.UnsupportedError
@@ -430,11 +452,13 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			if st.breaker.State() == Open {
 				// This very failure was the one that opened it. There is no point in waiting to find out.
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "circuit_open"})
+				r.skipped(ctx, t.Name, "circuit_open")
 				ex.circuitOpen = true
 				break
 			}
 			if !st.budget.TryRetry() {
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "retry_budget_exhausted"})
+				r.skipped(ctx, t.Name, "retry_budget_exhausted")
 				break
 			}
 			wait := r.backoff(try)
@@ -448,6 +472,20 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 		}
 	}
 	return r.exhausted(res, ex, targets), ex
+}
+
+// attemptStart tells the observer, if there is one, that a provider is about to be called.
+func (r *Router) attemptStart(ctx context.Context, t Target) (context.Context, func(string)) {
+	if r.obs == nil {
+		return ctx, func(string) {}
+	}
+	return r.obs.AttemptStart(ctx, t.Name, t.Model)
+}
+
+func (r *Router) skipped(ctx context.Context, provider, reason string) {
+	if r.obs != nil {
+		r.obs.Skipped(ctx, provider, reason)
+	}
 }
 
 func (r *Router) exhausted(res Result, ex *ExhaustedError, targets []Target) Result {
