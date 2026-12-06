@@ -256,7 +256,7 @@ func (g *Gateway) relayStream(w http.ResponseWriter, r *http.Request, in *info, 
 		g.upstreamFailed(w, r, in, err)
 		return
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	chunk, err := st.Recv()
 	if errors.Is(err, io.EOF) {

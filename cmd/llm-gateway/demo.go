@@ -146,7 +146,7 @@ func (d *demo) run(m *mock.Mock) bool {
 		} `json:"data"`
 	}
 	err = json.NewDecoder(resp.Body).Decode(&models)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err != nil {
 		return fail(err)
 	}
@@ -172,7 +172,7 @@ func (d *demo) run(m *mock.Mock) bool {
 		Usage chat.Usage `json:"usage"`
 	}
 	err = json.NewDecoder(resp.Body).Decode(&plain)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err != nil || len(plain.Choices) == 0 {
 		return fail(fmt.Errorf("plain request: %v", err))
 	}
@@ -214,7 +214,7 @@ func (d *demo) run(m *mock.Mock) bool {
 			text.WriteString(c.Choices[0].Delta.Content)
 		}
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	say("3. streamed request: %d, %d events, ends with [DONE]: %v, first token after %d ms", resp.StatusCode, events, sawDone, first.Milliseconds())
 	say("   %q", text.String())
 
@@ -234,7 +234,7 @@ func (d *demo) run(m *mock.Mock) bool {
 			} `json:"error"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&e)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		say("   %s: %d %s", c.label, resp.StatusCode, e.Error.Code)
 	}
 	say("   the provider saw %d chat requests, and none of the 3 refused ones", m.Stats().Requests)
@@ -251,7 +251,7 @@ func (d *demo) run(m *mock.Mock) bool {
 		} `json:"error"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&e)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	say("\n7. provider down: %d %s (one provider per model for now: fallback routing is the next milestone)", resp.StatusCode, e.Error.Code)
 	return true
 }
