@@ -51,11 +51,9 @@ type anthropicSource struct {
 	URL       string `json:"url,omitempty"`
 }
 
-// fieldsDropped only tune or label the answer and have no Anthropic equivalent.
-var fieldsDropped = map[string]bool{
-	"presence_penalty": true, "frequency_penalty": true, "seed": true, "logit_bias": true,
-	"store": true, "metadata": true, "service_tier": true, "stream_options": true,
-}
+// Every other field of the request is dropped: penalties, seed, logit_bias, store, service_tier, metadata and anything the
+// gateway has never heard of only tune or label the answer, and have no Anthropic equivalent. Anthropic refuses unknown
+// fields, so they cannot be passed on as they are for an OpenAI provider.
 
 // fieldsRefused would change what the request means if they were dropped.
 var fieldsRefused = []string{"tools", "tool_choice", "functions", "function_call", "response_format", "logprobs", "top_logprobs", "audio", "modalities", "prediction"}

@@ -106,11 +106,16 @@ jobs:
       - name: Run the demo and read its summary
         run: |
           ./llm-gateway demo | tee demo.txt
-          grep -E "plain request: 200, answered by mock-openai" demo.txt
-          grep -E "streamed request: 200, .* ends with \[DONE\]: true" demo.txt
-          grep -E "wrong key: 401 invalid_api_key" demo.txt
-          grep -E "model the team may not use: 404 model_not_found" demo.txt
-          grep -E "provider down: 502 upstream_error" demo.txt
+          grep -F "2. plain request: 200 from mock-openai via mock-openai:ok" demo.txt
+          grep -E "3. streamed request: 200, .* ends with \[DONE\]: true" demo.txt
+          grep -F "wrong key: 401 invalid_api_key" demo.txt
+          grep -F "model the team may not use: 404 model_not_found" demo.txt
+          grep -F "request 1: 200 from mock-anthropic via mock-openai:http_503 > mock-openai:http_503 > mock-anthropic:ok" demo.txt
+          grep -F "circuit breaker of mock-openai: open" demo.txt
+          grep -F "6. streamed request during the outage: 200 from mock-anthropic, ends with [DONE]: true" demo.txt
+          grep -F "request: 200 from mock-openai via mock-openai:ok" demo.txt
+          grep -F "circuit breaker of mock-openai: closed" demo.txt
+          grep -F "503 all_providers_unavailable" demo.txt
 
   separate-processes:
     name: The gateway and the mock work as separate processes
@@ -123,7 +128,7 @@ jobs:
           go-version: "1.26.x"
           check-latest: true
       - run: go build -o llm-gateway ./cmd/llm-gateway
-      - name: Start both, send a request through, stop both
+      - name: Start everything, send requests through, take a provider down, stop everything
         run: |
           ./llm-gateway keygen -id ci > keygen.txt
           key=$(grep -o 'lgw-[0-9a-f]*' keygen.txt | head -1)
@@ -131,7 +136,9 @@ jobs:
           sed "s/REPLACE-WITH-THE-OUTPUT-OF-keygen/$hash/" examples/gateway.json > gateway.json
 
           ./llm-gateway mock -addr 127.0.0.1:9001 -name mock-openai &
-          mock_pid=$!
+          openai_pid=$!
+          ./llm-gateway mock -addr 127.0.0.1:9002 -name mock-anthropic &
+          claude_pid=$!
           ./llm-gateway serve -config gateway.json 2> gateway.log &
           gw_pid=$!
           for i in $(seq 1 30); do
@@ -139,23 +146,45 @@ jobs:
             sleep 1
           done
 
-          code=$(curl -s -o answer.json -w '%{http_code}' http://127.0.0.1:8080/v1/chat/completions \
-            -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
-            -d '{"model":"smart","messages":[{"role":"user","content":"hello from CI"}]}')
-          echo "with the key: $code"; cat answer.json
+          ask() {
+            curl -s -D headers.txt -o answer.json -w '%{http_code}' http://127.0.0.1:8080/v1/chat/completions \
+              -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+              -d '{"model":"smart","messages":[{"role":"user","content":"hello from CI"}]}'
+          }
+
+          code=$(ask)
+          echo "healthy: $code"; cat answer.json; grep -i '^x-gateway' headers.txt
           [ "$code" = "200" ]
           grep -q "hello from CI" answer.json
+          grep -qi '^x-gateway-provider: mock-openai' headers.txt
 
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/chat/completions \
             -H 'Authorization: Bearer wrong' -H 'Content-Type: application/json' -d '{}')
           echo "with a wrong key: $code"
           [ "$code" = "401" ]
 
+          # The first provider goes down. The same request is now answered by the second, through the translation.
+          curl -fsS -X PUT http://127.0.0.1:9001/__mock/faults -d '{"error_rate":1,"error_status":503}'
+          code=$(ask)
+          echo "mock-openai down: $code"; cat answer.json; grep -i '^x-gateway' headers.txt
+          [ "$code" = "200" ]
+          grep -q "Mock answer from mock-anthropic" answer.json
+          grep -qi '^x-gateway-provider: mock-anthropic' headers.txt
+          grep -qi '^x-gateway-attempts: 3' headers.txt
+
+          # Streams fail over too, and arrive as OpenAI chunks.
+          curl -sN http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+            -d '{"model":"smart","stream":true,"messages":[{"role":"user","content":"stream from CI"}]}' > stream.txt
+          head -3 stream.txt
+          grep -q '"object":"chat.completion.chunk"' stream.txt
+          tail -2 stream.txt | grep -q '\[DONE\]'
+
           kill -TERM $gw_pid
           wait $gw_pid
           echo "gateway exit code: $?"
           grep -q '"msg":"stopped"' gateway.log
-          kill $mock_pid
+          grep -q '"fallback":true' gateway.log
+          kill $openai_pid $claude_pid
       - name: Gateway log on failure
         if: failure()
         run: cat gateway.log

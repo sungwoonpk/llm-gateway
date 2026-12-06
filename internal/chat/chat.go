@@ -168,15 +168,6 @@ func (r *Request) Raw(name string) (json.RawMessage, bool) {
 	return v, ok
 }
 
-// FieldNames lists the top-level fields of the request, in no particular order.
-func (r *Request) FieldNames() []string {
-	names := make([]string, 0, len(r.fields))
-	for k := range r.fields {
-		names = append(names, k)
-	}
-	return names
-}
-
 // Body renders the request for an upstream: the same JSON, with the model replaced by the upstream's own name. For a
 // streamed request the usage chunk is always switched on, because the gateway counts tokens from it.
 func (r *Request) Body(model string) ([]byte, error) {

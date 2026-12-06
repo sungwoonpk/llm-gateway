@@ -407,3 +407,18 @@ func TestStreamRequestsUsageAndSendsSSEAccept(t *testing.T) {
 		t.Fatalf("accept=%q stream_options=%s", accept, body["stream_options"])
 	}
 }
+
+func TestChatRefusesAnAbsurdlyLargeAnswer(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := []byte(strings.Repeat("x", 1<<20))
+		for i := 0; i < maxResponseBytes/len(chunk)+2; i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+	_, err := newProvider(t, h).Chat(context.Background(), request(t, plain), "m")
+	if ue := asUpstream(t, err); ue.Status != 0 || !strings.Contains(ue.Error(), "larger than") {
+		t.Fatalf("%v", err)
+	}
+}

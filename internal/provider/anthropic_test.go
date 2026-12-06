@@ -468,3 +468,9 @@ data: {"type":"error","error":{"type":"` + typ + `","message":"boom"}}`
 		}
 	})
 }
+
+func TestAnthropicName(t *testing.T) {
+	if got := newAnthropic(t, mock.New(mock.Options{})).Name(); got != "claude" {
+		t.Fatal(got)
+	}
+}
