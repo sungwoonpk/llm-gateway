@@ -1,8 +1,8 @@
 # llm-gateway
 
-One OpenAI-compatible endpoint in front of several LLM providers. When a provider fails, the request moves to the next one in the chain. Teams get their own keys and model lists, streamed answers are relayed chunk by chunk, and every request leaves one structured log line. It is a demo project: everything runs against built-in mock providers, so it needs no account, no API key and no money.
+One OpenAI-compatible endpoint in front of several LLM providers. When a provider fails, the request moves to the next one in the chain. Teams get their own keys, model lists, rate limits and dollar budgets, streamed answers are relayed chunk by chunk, and every request leaves one structured log line. It is a demo project: everything runs against built-in mock providers, so it needs no account, no API key and no money.
 
-Status: milestone 2 of 5. Rate limits and budgets, metrics and a dashboard are on the [roadmap](docs/roadmap.md).
+Status: milestone 3 of 5. Metrics and a dashboard, then a load demo with measurements, are on the [roadmap](docs/roadmap.md).
 
 ## Why it is built this way
 
@@ -14,6 +14,8 @@ Status: milestone 2 of 5. Rate limits and budgets, metrics and a dashboard are o
 | Fail over only before the first chunk of a stream | After that, switching would splice two answers together. [Decision 0004](docs/decisions/0004-first-chunk-before-the-status-line.md) |
 | Retry some failures, move on from others, return the client's own mistakes | [Decision 0007](docs/decisions/0007-retry-and-failover-policy.md) |
 | A circuit breaker and a retry budget per provider | A dead provider costs one fast refusal, and retries cannot become a storm. [0008](docs/decisions/0008-circuit-breaker.md), [0009](docs/decisions/0009-retry-budget.md) |
+| Reserve an estimate, then settle to the real count | A limit only holds under concurrency if it is charged before the answer exists. [Decision 0011](docs/decisions/0011-reserve-then-settle.md) |
+| Redis for limits shared between instances, and the operator picks what happens when it is down | [0012](docs/decisions/0012-redis-for-shared-limits.md), [0013](docs/decisions/0013-when-the-limit-store-is-down.md) |
 
 ## What it does
 
@@ -22,6 +24,7 @@ Status: milestone 2 of 5. Rate limits and budgets, metrics and a dashboard are o
 - Speaks the OpenAI protocol (also Ollama and anything that copies it) and the Anthropic Messages API, translated both ways, streams included.
 - Retries with jittered backoff, honours `Retry-After`, stops calling a provider that keeps failing, and lets one test request through to see when it is back.
 - Authenticates team keys stored as SHA-256 hashes, with a model allow-list per team.
+- Limits each team's requests and tokens per minute and its dollars per day or month, in memory or through Redis so that several instances share one limit, and answers 429 with the headers OpenAI's clients read.
 - Translates failures into honest statuses (429, 502, 503, 504, 400) and never leaks provider credentials.
 - Logs one JSON line per request: team, model, the provider that answered, every attempt, time to first token, tokens. Never a key or a prompt.
 
@@ -31,7 +34,7 @@ Status: milestone 2 of 5. Rate limits and budgets, metrics and a dashboard are o
 make demo
 ```
 
-That starts two mock providers and the gateway inside one process, and walks through a plain request, a stream, three refusals, an outage with retries and failover, the breaker opening and closing, and everything going down. To run them as separate processes:
+That starts two mock providers and the gateway inside one process, and walks through a plain request, a stream, three refusals, an outage with retries and failover, the breaker opening and closing, everything going down, a rate limit and a budget running out. To run them as separate processes:
 
 ```
 go build -o bin/llm-gateway ./cmd/llm-gateway
@@ -47,7 +50,7 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 | Send a request | `curl localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -d '{"model":"smart","messages":[{"role":"user","content":"hi"}]}'` |
 | Take the first provider down | `curl -X PUT localhost:9001/__mock/faults -d '{"error_rate":1,"error_status":503}'` |
 | See who answered | Look at the `X-Gateway-Provider` and `X-Gateway-Attempts` headers, or the `attempts` field of the log line |
-| Add a fallback or change the retry policy | [docs/configuration.md](docs/configuration.md) |
+| Add a fallback, change the retry policy or give a team limits | [docs/configuration.md](docs/configuration.md) |
 | Point a model at Ollama | A provider with `base_url` `http://127.0.0.1:11434/v1`, see [examples/gateway.json](examples/gateway.json) |
 | Run every check CI runs | `make check` |
 
@@ -56,6 +59,7 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 | Doc | Contents |
 |---|---|
 | [docs/routing.md](docs/routing.md) | What is retried, what fails over, the breaker, the budget, streams |
+| [docs/limits.md](docs/limits.md) | Requests, tokens and dollars per team, how they are reserved and settled, Redis, and what happens when it is down |
 | [docs/architecture.md](docs/architecture.md) | Request flow, packages, streaming, error mapping, the access log |
 | [docs/configuration.md](docs/configuration.md) | Every setting |
 | [docs/api.md](docs/api.md) | Endpoints, headers, error codes |
@@ -67,4 +71,4 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 
 ## Honest status
 
-All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** The Anthropic translation does not cover tool calls yet: those requests need an OpenAI-protocol provider in the chain.
+All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes, and runs two gateways against a real Redis to check that they share a limit and survive losing it. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** The Anthropic translation does not cover tool calls yet: those requests need an OpenAI-protocol provider in the chain.
