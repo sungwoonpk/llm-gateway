@@ -1,0 +1,73 @@
+# Architecture
+
+## One request, start to finish
+
+```
+client
+  |  POST /v1/chat/completions   Authorization: Bearer <team key>
+  v
+gateway.ServeHTTP            request id, access log (one line when the request ends)
+  |
+  |-- authenticate           sha256(key) -> team and key id          401 invalid_api_key
+  |-- read body              capped at max_body_bytes                413 request_too_large
+  |-- chat.ParseRequest      model, messages, stream checked         400 invalid_request_error
+  |-- route                  alias -> provider and upstream model    404 model_not_found
+  |                          (also checks the team's allow-list)
+  v
+provider.Chat / provider.Stream      the adapter for that provider
+  |
+  v
+upstream (OpenAI, Ollama, mock ...)
+```
+
+A refused request never reaches a provider. The tests count the provider's requests to prove it.
+
+## Packages
+
+| Package | Job |
+|---|---|
+| `cmd/llm-gateway` | The command line: `serve`, `mock`, `keygen`, `demo`. |
+| `internal/chat` | The types everything agrees on: `Request`, `Provider`, `Stream`, `Chunk`, `UpstreamError`. No I/O. |
+| `internal/config` | Strict JSON loading, defaults, and validation that reports every problem at once. |
+| `internal/gateway` | The HTTP handler: auth, routing, relaying, error translation, the access log. |
+| `internal/provider` | Adapters. `openai.go` speaks the OpenAI protocol (also Ollama). `build.go` creates them from the configuration. |
+| `internal/mock` | A provider stand-in with fault injection, see [mock-provider.md](mock-provider.md). |
+| `internal/httpserve` | Serve until a context ends, then drain gracefully. |
+
+The dependency direction is one way: `gateway` and `provider` both depend on `chat`, never on each other. A new provider is a new file that implements `chat.Provider`.
+
+## Requests are rewritten, not rebuilt
+
+`chat.ParseRequest` decodes only the fields the gateway acts on (`model`, `messages`, `stream`, `stream_options`) and keeps every other field as raw JSON. `Request.Body(model)` writes the same object back with the model swapped for the upstream's own name. A parameter the gateway has never heard of, such as a new tool option, still reaches the upstream untouched. Tests check this.
+
+## Streaming
+
+A streamed call goes through four steps, and the order matters:
+
+1. The adapter sends the request and waits for the response headers. A non-2xx answer is an error here.
+2. The gateway reads the first chunk before it sends any status line. A provider that fails at the start therefore produces a real error status (502, 504 and so on) instead of a 200 with an error in the body. This is also the place a later milestone retries on another provider, because nothing has reached the client yet.
+3. After the first chunk the gateway commits to `200 text/event-stream` and flushes every chunk as it arrives. A client that leaves cancels the request context, which cancels the upstream call.
+4. If the stream breaks after that, the status line is gone. The gateway sends one `data: {"error": ...}` event and ends the body without `data: [DONE]`. A client that sees the stream end without `[DONE]` knows the answer is incomplete.
+
+The adapter treats a stream that ends before `[DONE]` as truncated, never as finished. It also enforces an idle limit between chunks (`stream_idle_timeout`), because a provider that goes quiet would otherwise hold the connection open forever.
+
+### Usage
+
+Token counts come from the final usage chunk. The gateway always asks the upstream for it (`stream_options.include_usage: true`). If the client did not ask for it, the gateway keeps the numbers and drops that chunk, so a client sees exactly the stream it asked for.
+
+## How upstream failures are reported
+
+| Upstream | Client sees | Why |
+|---|---|---|
+| 429 | 429 `upstream_rate_limited`, with `Retry-After` | The caller can back off. |
+| 401, 403 | 502 `upstream_auth_failed` | The client's request was fine. The gateway's own credential was refused, and that is not the client's to fix. The provider's message is not passed on. |
+| other 4xx | the same status, `upstream_rejected_request`, with the provider's message | The client's request is the problem. |
+| 5xx | 502 `upstream_error` | |
+| timeout or idle stream | 504 `upstream_timeout` | |
+| no answer, cut-off answer, not JSON | 502 `upstream_unreachable` | |
+
+## Access log
+
+One JSON line per request, written when the request ends: request id, method, path, status, outcome, duration, and where known the team, key id, model alias, provider, whether it streamed, time to first token, and prompt and completion tokens. It never contains a key, a header or any prompt text. Tests check that.
+
+`outcome` is one of `ok`, `unauthorized`, `bad_request`, `too_large`, `model_not_found`, `upstream_error`, `stream_error`, `client_gone`. A client that leaves is `client_gone`, not an upstream failure.
