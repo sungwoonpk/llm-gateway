@@ -55,7 +55,8 @@ wait_for "the dashboard is provisioned" sh -c "curl -fsS '$grafana/api/dashboard
 # through Grafana's own proxy to it.
 wait_for "grafana reaches the prometheus datasource" sh -c "curl -fsS -u admin:admin '$grafana/api/datasources/uid/prometheus/health' | grep -q '\"status\":\"OK\"'"
 # Every panel's first query, asked through Grafana's own datasource proxy, must succeed (an empty result is fine).
-queries=$(curl -fsS "$grafana/api/dashboards/uid/llm-gateway" | grep -o '"expr":"[^"]*"' | sed 's/^"expr":"//; s/"$//' | sort -u)
+command -v jq >/dev/null || fail "jq is needed to read the dashboard"
+queries=$(curl -fsS "$grafana/api/dashboards/uid/llm-gateway" | jq -r '.dashboard.panels[].targets[]?.expr' | sort -u)
 [ -n "$queries" ] || fail "no queries found in the dashboard"
 echo "$queries" | while IFS= read -r q; do
   curl -fsS -u admin:admin -G "$grafana/api/datasources/proxy/uid/prometheus/api/v1/query" --data-urlencode "query=$q" | grep -q '"status":"success"' \
