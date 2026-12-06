@@ -13,6 +13,8 @@ gateway.ServeHTTP            request id, access log (one line when the request e
   |-- chat.ParseRequest      model, messages, stream checked         400 invalid_request_error
   |-- route                  alias -> chain of targets               404 model_not_found
   |                          (also checks the team's allow-list)
+  |-- limiter.Admit          reserve requests, tokens and dollars    429 rate_limit_exceeded
+  |                          in one atomic step                      429 budget_exceeded
   v
 router                       walks the chain: breaker check, call, retry with backoff,
   |                          next provider; see routing.md
@@ -21,6 +23,9 @@ provider.Chat / provider.Stream      the adapter for that target
   |
   v
 upstream (OpenAI, Ollama, Anthropic, mock ...)
+  |
+  v
+Ticket.Settle                the reservation becomes what the request really used
 ```
 
 A refused request never reaches a provider. The tests count the provider's requests to prove it.
@@ -34,11 +39,12 @@ A refused request never reaches a provider. The tests count the provider's reque
 | `internal/config` | Strict JSON loading, defaults, and validation that reports every problem at once. |
 | `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. |
 | `internal/router` | The policy: which provider answers, retries and backoff, the circuit breaker and the retry budget per provider. See [routing.md](routing.md). |
+| `internal/limiter` | The per-team requests, tokens and dollars: token buckets, budgets, the reservation and its settlement, a memory store and a Redis store behind one interface, and what to do when the store is down. See [limits.md](limits.md). |
 | `internal/provider` | Adapters. `openai.go` speaks the OpenAI protocol (also Ollama), `anthropic.go` the Anthropic Messages API with a translation layer. `upstream.go` and `sse.go` are what they share. `build.go` creates them from the configuration. |
 | `internal/mock` | A provider stand-in with fault injection, speaking both protocols, see [mock-provider.md](mock-provider.md). |
 | `internal/httpserve` | Serve until a context ends, then drain gracefully. |
 
-The dependency direction is one way: `gateway` depends on `router` and `chat`, `router` and `provider` both depend on `chat`, and nothing depends on `gateway`. The router does not know what a provider is beyond the `chat.Provider` interface, so a new provider is a new file that implements it. Adding a provider with a different wire format means writing the translation in that file and a decoder for its stream events; the framing, the idle limit and the "ended before it said it was done" rule are shared (`sse.go`).
+The dependency direction is one way: `gateway` depends on `router`, `limiter` and `chat`, `router` and `provider` both depend on `chat`, and nothing depends on `gateway`. The router does not know what a provider is beyond the `chat.Provider` interface, so a new provider is a new file that implements it. Adding a provider with a different wire format means writing the translation in that file and a decoder for its stream events; the framing, the idle limit and the "ended before it said it was done" rule are shared (`sse.go`).
 
 ## Requests are rewritten, not rebuilt
 
@@ -78,4 +84,4 @@ When a chain was tried, the status is that of the last provider that actually fa
 
 One JSON line per request, written when the request ends: request id, method, path, status, outcome, duration, and where known the team, key id, model alias, the provider that answered, every attempt (`["mock-openai:http_503", "mock-anthropic:ok"]`), whether it fell back, whether it streamed, time to first token, and prompt and completion tokens. A circuit breaker changing state is logged separately, at WARN. It never contains a key, a header or any prompt text. Tests check that.
 
-`outcome` is one of `ok`, `unauthorized`, `bad_request`, `too_large`, `model_not_found`, `upstream_error`, `stream_error`, `client_gone`. A client that leaves is `client_gone`, not an upstream failure.
+`outcome` is one of `ok`, `unauthorized`, `bad_request`, `too_large`, `model_not_found`, `rate_limited`, `budget_exceeded`, `limiter_unavailable`, `upstream_error`, `stream_error`, `client_gone`. A client that leaves is `client_gone`, not an upstream failure.

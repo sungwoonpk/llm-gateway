@@ -31,6 +31,21 @@ Durations are strings such as `"250ms"` or `"2m"`.
 
 What these do is described in [routing.md](routing.md).
 
+## limiter
+
+Where the per-team counters are kept, and what to do when that store is down. Every field is optional. See [limits.md](limits.md).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `redis.addr` | none | `host:port`. Without a `redis` block the counters live in this process. |
+| `redis.password_env` | none | The environment variable that holds the password, so it is not in this file. |
+| `redis.db` | 0 | |
+| `redis.key_prefix` | `llm-gateway` | Starts every key, so one Redis can serve several gateways. |
+| `redis.timeout` | `50ms` | Bounds the connection and every command, and so the most a request waits for a dead Redis. |
+| `on_redis_error` | `local` | `local`, `allow` or `deny`, see [limits.md](limits.md#when-redis-is-down). |
+| `retry_redis_after` | `2s` | How long a failed Redis is left alone before one request tries it again. |
+| `default_max_output_tokens` | 1024 | The answer length assumed for a request that sets none, when estimating what to reserve. |
+
 ## providers
 
 | Field | Default | Meaning |
@@ -50,7 +65,7 @@ Keys are never read from this file, so the file can be committed.
 | Field | Meaning |
 |---|---|
 | `alias` | The name clients send as `model`. Unique. |
-| `targets` | The chain, in order: at least one `{"provider": "...", "model": "..."}`, where `provider` is a provider `name` and `model` is the name that provider knows. The same provider may appear twice with different models. The same provider and model twice is refused. |
+| `targets` | The chain, in order: at least one `{"provider": "...", "model": "..."}`, where `provider` is a provider `name` and `model` is the name that provider knows. The same provider may appear twice with different models. The same provider and model twice is refused. A target may carry a `price`: `{"input_per_million_usd": 0.15, "output_per_million_usd": 0.6}`, in dollars per million tokens. It is required for every target a team with a `budget_usd` can reach, and is used for nothing else. |
 
 Clients only ever see aliases, and the model list does not say which providers stand behind them. Moving an alias to another provider or model, or adding a fallback, is a configuration change.
 
@@ -69,6 +84,7 @@ The first target answers while it is healthy. The others are fallbacks.
 | `name` | Unique. Appears in the access log. |
 | `models` | Aliases the team may use. Empty or missing means all of them. |
 | `keys` | At least one: `{"id": "...", "sha256": "..."}`. |
+| `limits` | Optional: `requests_per_minute`, `tokens_per_minute`, `budget_usd` and `budget_period` (`day`, the default, or `month`). Zero or missing means no limit of that kind. See [limits.md](limits.md). |
 
 Only the SHA-256 of a key is stored, as 64 lower-case hex characters. `llm-gateway keygen -id NAME` makes a key and prints that line; give the team the key and paste the line here. A hash that appears twice is refused. The configuration is read once at start-up: change it, restart.
 

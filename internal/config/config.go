@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -42,6 +43,7 @@ type Config struct {
 	MaxBodyBytes    int64      `json:"max_body_bytes"`
 	ShutdownTimeout Duration   `json:"shutdown_timeout"`
 	Routing         Routing    `json:"routing"`
+	Limiter         Limiter    `json:"limiter"`
 	Providers       []Provider `json:"providers"`
 	Models          []Model    `json:"models"`
 	Teams           []Team     `json:"teams"`
@@ -62,6 +64,31 @@ type Routing struct {
 	// (retries only from the starting allowance) and must be told apart from "not set".
 	RetryBudgetRatio *float64 `json:"retry_budget_ratio"`
 	RetryBudgetMax   float64  `json:"retry_budget_max"`
+}
+
+// Limiter is how the per-team limits are kept. Without a redis block the counters live in this process, which is right
+// for one instance. With one they are shared by every instance that uses the same Redis.
+type Limiter struct {
+	Redis *Redis `json:"redis"`
+	// OnRedisError is what to do with a request while Redis cannot be reached: "local" keeps limiting with a counter
+	// in this process, "allow" lets everything through, "deny" refuses everything.
+	OnRedisError string `json:"on_redis_error"`
+	// RetryRedisAfter is how long a failed Redis is left alone before one request tries it again.
+	RetryRedisAfter Duration `json:"retry_redis_after"`
+	// DefaultMaxOutputTokens is the answer length assumed for a request that sets no limit of its own, when estimating
+	// what to reserve.
+	DefaultMaxOutputTokens int `json:"default_max_output_tokens"`
+}
+
+// Redis is where the shared counters are kept.
+type Redis struct {
+	Addr string `json:"addr"`
+	// PasswordEnv names the environment variable that holds the password, so that it is not in this file.
+	PasswordEnv string `json:"password_env"`
+	DB          int    `json:"db"`
+	KeyPrefix   string `json:"key_prefix"`
+	// Timeout bounds the connection and every command, and so the most a request waits for a dead Redis.
+	Timeout Duration `json:"timeout"`
 }
 
 // Provider is one upstream. Type "openai" speaks the OpenAI chat-completions protocol, which also covers Ollama and
@@ -88,13 +115,32 @@ type Model struct {
 type Target struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
+	// Price is what this provider charges for this model. It is needed for a team that has a dollar budget.
+	Price *Price `json:"price"`
+}
+
+// Price is in US dollars per million tokens.
+type Price struct {
+	InputPerMillion  float64 `json:"input_per_million_usd"`
+	OutputPerMillion float64 `json:"output_per_million_usd"`
 }
 
 // Team is a group of API keys that share an allow-list of models. An empty list allows every model.
 type Team struct {
-	Name   string   `json:"name"`
-	Models []string `json:"models"`
-	Keys   []Key    `json:"keys"`
+	Name   string      `json:"name"`
+	Models []string    `json:"models"`
+	Keys   []Key       `json:"keys"`
+	Limits *TeamLimits `json:"limits"`
+}
+
+// TeamLimits is what a team may use. Every field is optional and zero means no limit of that kind.
+type TeamLimits struct {
+	RequestsPerMinute int64 `json:"requests_per_minute"`
+	TokensPerMinute   int64 `json:"tokens_per_minute"`
+	// BudgetUSD is how many dollars the team may spend in one period, counted from the prices of the targets.
+	BudgetUSD float64 `json:"budget_usd"`
+	// BudgetPeriod is "day" (the default) or "month", both in UTC.
+	BudgetPeriod string `json:"budget_period"`
 }
 
 // Key is one API key. Only its SHA-256 is stored, as lower-case hex, so the configuration file holds nothing a
@@ -193,6 +239,29 @@ func (c *Config) applyDefaults() {
 	if r.RetryBudgetMax == 0 {
 		r.RetryBudgetMax = 10
 	}
+	l := &c.Limiter
+	if l.OnRedisError == "" {
+		l.OnRedisError = "local"
+	}
+	if l.RetryRedisAfter.Duration == 0 {
+		l.RetryRedisAfter.Duration = 2 * time.Second
+	}
+	if l.DefaultMaxOutputTokens == 0 {
+		l.DefaultMaxOutputTokens = 1024
+	}
+	if rd := l.Redis; rd != nil {
+		if rd.KeyPrefix == "" {
+			rd.KeyPrefix = "llm-gateway"
+		}
+		if rd.Timeout.Duration == 0 {
+			rd.Timeout.Duration = 50 * time.Millisecond
+		}
+	}
+	for i := range c.Teams {
+		if tl := c.Teams[i].Limits; tl != nil && tl.BudgetUSD > 0 && tl.BudgetPeriod == "" {
+			tl.BudgetPeriod = "day"
+		}
+	}
 	for i := range c.Providers {
 		p := &c.Providers[i]
 		if p.Type == "" {
@@ -275,7 +344,8 @@ func (c *Config) Validate() error {
 		if len(m.Targets) == 0 {
 			bad("%s: at least one target is required", where)
 		}
-		seen := map[Target]bool{}
+		type pm struct{ provider, model string }
+		seen := map[pm]bool{}
 		for j, t := range m.Targets {
 			tw := fmt.Sprintf("%s targets[%d]", where, j)
 			if !providers[t.Provider] {
@@ -284,14 +354,35 @@ func (c *Config) Validate() error {
 			if t.Model == "" {
 				bad("%s: model is required", tw)
 			}
-			if seen[t] {
+			if seen[pm{t.Provider, t.Model}] {
 				bad("%s: the same provider and model appear twice in one chain", tw)
 			}
-			seen[t] = true
+			seen[pm{t.Provider, t.Model}] = true
+			if p := t.Price; p != nil && (p.InputPerMillion < 0 || p.OutputPerMillion < 0) {
+				bad("%s: prices must not be negative", tw)
+			}
 		}
 	}
 	if len(c.Models) == 0 {
 		bad("at least one model is required")
+	}
+
+	lm := c.Limiter
+	switch lm.OnRedisError {
+	case "local", "allow", "deny":
+	default:
+		bad(`limiter: on_redis_error must be "local", "allow" or "deny"`)
+	}
+	if lm.DefaultMaxOutputTokens < 1 {
+		bad("limiter: default_max_output_tokens must be at least 1")
+	}
+	if rd := lm.Redis; rd != nil {
+		if h, port, err := net.SplitHostPort(rd.Addr); err != nil || h == "" || port == "" {
+			bad(`limiter: redis addr %q must be host:port`, rd.Addr)
+		}
+		if rd.DB < 0 {
+			bad("limiter: redis db must not be negative")
+		}
 	}
 
 	teams := map[string]bool{}
@@ -312,6 +403,7 @@ func (c *Config) Validate() error {
 				bad("%s: model %q is not defined", where, a)
 			}
 		}
+		c.validateLimits(where, t, bad)
 		if len(t.Keys) == 0 {
 			bad("%s: at least one key is required", where)
 		}
@@ -334,4 +426,39 @@ func (c *Config) Validate() error {
 		bad("at least one team is required")
 	}
 	return errors.Join(errs...)
+}
+
+// validateLimits checks a team's limits, and that a dollar budget can be counted: every target the team can reach
+// must have a price, because a request is charged by the target that answered it.
+func (c *Config) validateLimits(where string, t Team, bad func(string, ...any)) {
+	l := t.Limits
+	if l == nil {
+		return
+	}
+	if l.RequestsPerMinute < 0 || l.TokensPerMinute < 0 || l.BudgetUSD < 0 {
+		bad("%s: limits must not be negative", where)
+	}
+	if l.BudgetPeriod != "" && l.BudgetPeriod != "day" && l.BudgetPeriod != "month" {
+		bad(`%s: budget_period must be "day" or "month"`, where)
+	}
+	if l.BudgetPeriod != "" && l.BudgetUSD == 0 {
+		bad("%s: budget_period is set but budget_usd is not", where)
+	}
+	if l.BudgetUSD == 0 {
+		return
+	}
+	allowed := map[string]bool{}
+	for _, a := range t.Models {
+		allowed[a] = true
+	}
+	for _, m := range c.Models {
+		if len(allowed) > 0 && !allowed[m.Alias] {
+			continue
+		}
+		for _, tg := range m.Targets {
+			if tg.Price == nil {
+				bad("%s has a budget, so model %q target %s/%s needs a price", where, m.Alias, tg.Provider, tg.Model)
+			}
+		}
+	}
 }

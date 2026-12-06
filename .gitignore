@@ -3,3 +3,4 @@ cover.out
 *.test
 .env
 .DS_Store
+/llm-gateway

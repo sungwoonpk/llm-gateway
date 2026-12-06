@@ -1,8 +1,10 @@
-# 0002. Go, the standard library only, and a JSON configuration file
+# 0002. Go, the standard library, and a JSON configuration file
+
+> Amended by [decision 0012](0012-redis-for-shared-limits.md): since milestone 3 there are two dependencies, a Redis client and, for tests, miniredis. Everything else below still holds.
 
 ## Decision
 
-The gateway is written in Go with no third-party dependencies. The configuration is one JSON file, decoded strictly.
+The gateway is written in Go and, for the first two milestones, had no third-party dependencies. The configuration is one JSON file, decoded strictly.
 
 ## Why
 

@@ -14,16 +14,17 @@
     {
       "alias": "smart",
       "targets": [
-        { "provider": "mock-openai", "model": "mock-large" },
-        { "provider": "mock-anthropic", "model": "mock-claude" }
+        { "provider": "mock-openai", "model": "mock-large", "price": { "input_per_million_usd": 2.5, "output_per_million_usd": 10 } },
+        { "provider": "mock-anthropic", "model": "mock-claude", "price": { "input_per_million_usd": 3, "output_per_million_usd": 15 } }
       ]
     },
-    { "alias": "cheap", "targets": [{ "provider": "mock-openai", "model": "mock-small" }] },
+    { "alias": "cheap", "targets": [{ "provider": "mock-openai", "model": "mock-small", "price": { "input_per_million_usd": 0.15, "output_per_million_usd": 0.6 } }] },
     { "alias": "local", "targets": [{ "provider": "ollama", "model": "llama3.2" }] }
   ],
   "teams": [
     {
       "name": "search",
+      "limits": { "requests_per_minute": 60, "tokens_per_minute": 40000 },
       "keys": [{ "id": "example", "sha256": "REPLACE-WITH-THE-OUTPUT-OF-keygen" }]
     }
   ]

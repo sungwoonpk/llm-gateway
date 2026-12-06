@@ -54,12 +54,19 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintln(stderr, "serve:", err)
 		return 1
 	}
+	lim, closer, err := buildLimiter(cfg, getenv, log)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	defer func() { _ = closer.Close() }()
+	gw.SetLimiter(lim)
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		fmt.Fprintln(stderr, "serve:", err)
 		return 1
 	}
-	log.Info("listening", "addr", ln.Addr().String(), "providers", len(cfg.Providers), "models", len(cfg.Models), "teams", len(cfg.Teams))
+	log.Info("listening", "addr", ln.Addr().String(), "providers", len(cfg.Providers), "models", len(cfg.Models), "teams", len(cfg.Teams), "limiter", limiterMode(cfg))
 	if err := httpserve.Serve(ctx, ln, gw, cfg.ShutdownTimeout.Duration); err != nil {
 		log.Error("stopped with an error", "error", err.Error())
 		return 1
