@@ -61,6 +61,19 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 	}
 	defer func() { _ = closer.Close() }()
 	gw.SetLimiter(lim)
+	ledger, ledgerCloser, err := buildUsage(cfg, getenv, log)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	defer func() { _ = ledgerCloser.Close() }()
+	gw.SetUsage(ledger)
+	// The ledger writes its totals in the background. When serving ends it writes the last ones, and the connection is
+	// closed only after that.
+	uctx, stopUsage := context.WithCancel(ctx)
+	usageDone := make(chan struct{})
+	go func() { defer close(usageDone); ledger.Run(uctx) }()
+	defer func() { stopUsage(); <-usageDone }()
 	stopTelemetry, err := startTelemetry(ctx, cfg, gw, log)
 	if err != nil {
 		fmt.Fprintln(stderr, "serve:", err)

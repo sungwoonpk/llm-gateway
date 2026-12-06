@@ -37,6 +37,7 @@ func startTelemetry(ctx context.Context, cfg *config.Config, gw *gateway.Gateway
 		m = metrics.New()
 		mux := http.NewServeMux()
 		mux.Handle("GET /metrics", m.Handler())
+		mux.Handle("GET /usage", gw.OperatorUsage())
 		mctx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() {
@@ -46,7 +47,7 @@ func startTelemetry(ctx context.Context, cfg *config.Config, gw *gateway.Gateway
 			}
 		}()
 		stopMetrics = func() { cancel(); <-done }
-		log.Info("serving metrics", "addr", ln.Addr().String(), "path", "/metrics")
+		log.Info("serving metrics", "addr", ln.Addr().String(), "path", "/metrics", "usage_path", "/usage")
 	}
 
 	if t := o.Tracing; t != nil {

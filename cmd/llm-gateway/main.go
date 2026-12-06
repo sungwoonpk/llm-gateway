@@ -10,7 +10,7 @@ import (
 	"syscall"
 )
 
-const usage = `llm-gateway - one OpenAI-compatible endpoint in front of several LLM providers
+const usageText = `llm-gateway - one OpenAI-compatible endpoint in front of several LLM providers
 
 Usage:
   llm-gateway serve  -config FILE [-log-level info]   run the gateway
@@ -33,7 +33,7 @@ func main() {
 // run is main without the process around it, so the tests can drive it.
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprint(stderr, usage)
+		fmt.Fprint(stderr, usageText)
 		return 2
 	}
 	rest := args[1:]
@@ -51,9 +51,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	case "bench":
 		return benchCmd(ctx, rest, stdout, stderr)
 	case "-h", "-help", "--help", "help":
-		fmt.Fprint(stdout, usage)
+		fmt.Fprint(stdout, usageText)
 		return 0
 	}
-	fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usage)
+	fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usageText)
 	return 2
 }
