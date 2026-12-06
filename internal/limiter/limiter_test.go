@@ -154,6 +154,35 @@ func TestSettlingIsOnceAndSurvivesACancelledRequest(t *testing.T) {
 	}
 }
 
+func TestAReleasedTicketTakesEffectOnceAndSettlingAfterItDoesNothing(t *testing.T) {
+	c := newClock()
+	f := &flaky{inner: NewMemory(WithMemoryClock(c.Now))}
+	l := New(Options{Store: f, Now: c.Now})
+	lim := Limits{RequestsPerMinute: 10, TokensPerMinute: 6000}
+	tk, _, _ := l.Admit(context.Background(), "a", lim, 4000, 0)
+	tk.Release()
+	tk.Release()
+	tk.Settle(9000, 0) // too late: the admission is already undone
+	if f.settled.Load() != 1 {
+		t.Fatalf("the store was told %d times, want once", f.settled.Load())
+	}
+	if _, d, _ := l.Admit(context.Background(), "a", lim, 1, 0); d.RemainingRequests != 9 || d.RemainingTokens != 5999 {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestReleasingNothingIsFine(t *testing.T) {
+	var tk *Ticket
+	tk.Release() // a team without limits has no ticket
+	l := New(Options{Store: &flaky{inner: NewMemory()}, Policy: PolicyAllow, Cooldown: time.Second})
+	l.primary.(*flaky).failing.Store(true)
+	tk, d, err := l.Admit(context.Background(), "a", lim, 0, 0)
+	if err != nil || !d.Allowed {
+		t.Fatal(d, err)
+	}
+	tk.Release() // let through unchecked: there is nothing to give back
+}
+
 func TestAFailedSettlementLeavesTheEstimateCharged(t *testing.T) {
 	l, f, _, logs := newLimiter(PolicyLocal)
 	tk, _, _ := l.Admit(context.Background(), "a", Limits{TokensPerMinute: 6000}, 4000, 0)

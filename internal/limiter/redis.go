@@ -98,12 +98,19 @@ end
 return {1, 0, 0, rem_req, rem_tok, rem_budget}
 `
 
-// KEYS: tokens bucket, budget counter.
-// ARGV: now, tokens/min, tokens reserved, tokens used, budget, cost reserved, cost used, budget expiry.
+// KEYS: tokens bucket, budget counter, requests bucket.
+// ARGV: now, tokens/min, tokens reserved, tokens used, budget, cost reserved, cost used, budget expiry, requests/min,
+// release (1 to give the request back too).
 const luaSettle = luaCommon + `
 local now = now_ms()
 local tpm = tonumber(ARGV[2])
 local budget = tonumber(ARGV[5])
+local rpm = tonumber(ARGV[9])
+
+if rpm > 0 and ARGV[10] == '1' then
+  -- a bucket that is already full stays full: level never reports more than a bucket holds
+  store(KEYS[3], level(KEYS[3], rpm, now) + 1, now)
+end
 
 if tpm > 0 then
   local reserved = math.min(tonumber(ARGV[3]), tpm)
@@ -228,8 +235,13 @@ func (r *Redis) Settle(ctx context.Context, s Settlement) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*r.wait)
 	defer cancel()
 	lim := s.Limits
+	release := 0
+	if s.Release {
+		release = 1
+	}
 	return r.settle.Run(ctx, r.client,
-		[]string{r.key(s.Team, "tpm"), r.key(s.Team, "budget:"+s.PeriodKey)},
+		[]string{r.key(s.Team, "tpm"), r.key(s.Team, "budget:"+s.PeriodKey), r.key(s.Team, "rpm")},
 		r.nowArg(), lim.TokensPerMinute, s.ReservedTokens, s.ActualTokens, lim.BudgetMicros, s.ReservedCost, s.ActualCost, s.PeriodEnd.Add(time.Hour).Unix(),
+		lim.RequestsPerMinute, release,
 	).Err()
 }

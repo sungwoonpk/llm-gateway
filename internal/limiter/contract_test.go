@@ -101,6 +101,16 @@ func settle(t *testing.T, s Store, team string, lim Limits, resTok, actTok, resC
 	}
 }
 
+func release(t *testing.T, s Store, team string, lim Limits, resTok, resCost int64) {
+	t.Helper()
+	key, end := period()
+	err := s.Settle(context.Background(), Settlement{Team: team, Limits: lim, PeriodKey: key, PeriodEnd: end,
+		ReservedTokens: resTok, ReservedCost: resCost, Release: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestUnlimitedChargesNothing(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, s Store, _ *clock) {
 		for range 100 {
@@ -327,6 +337,59 @@ func TestConcurrentAdmissionsNeverExceedTheLimit(t *testing.T) {
 		// 20 by the bucket, and 10 by the budget: the tighter one decides.
 		if allowed.Load() != 10 {
 			t.Fatalf("%d admitted, want exactly 10", allowed.Load())
+		}
+	})
+}
+
+func TestReleaseGivesBackTheRequestAndEverythingReserved(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, s Store, _ *clock) {
+		lim := Limits{RequestsPerMinute: 10, TokensPerMinute: 1000, BudgetMicros: 1000}
+		// Not a full bucket: the give-back must be exactly one request, not zero and not two.
+		for range 3 {
+			admit(t, s, "a", lim, 0, 0)
+		}
+		if d := admit(t, s, "a", lim, 500, 300); !d.Allowed || d.RemainingRequests != 6 {
+			t.Fatalf("%+v", d)
+		}
+		release(t, s, "a", lim, 500, 300)
+		d := admit(t, s, "a", lim, 1, 0)
+		if !d.Allowed || d.RemainingRequests != 6 || d.RemainingTokens != 999 || d.BudgetRemaining != 1000 {
+			t.Fatalf("a released admission should leave no trace: %+v", d)
+		}
+	})
+}
+
+func TestAnOrdinarySettlementKeepsTheRequestCharged(t *testing.T) {
+	// The other half of the rule above: a request that ran and failed is still a request.
+	forEachBackend(t, func(t *testing.T, s Store, _ *clock) {
+		lim := Limits{RequestsPerMinute: 10}
+		admit(t, s, "a", lim, 0, 0)
+		settle(t, s, "a", lim, 0, 0, 0, 0)
+		if d := admit(t, s, "a", lim, 0, 0); d.RemainingRequests != 8 {
+			t.Fatalf("%+v", d)
+		}
+	})
+}
+
+func TestReleaseNeverFillsABucketBeyondItsCapacity(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, s Store, c *clock) {
+		lim := Limits{RequestsPerMinute: 10}
+		admit(t, s, "a", lim, 0, 0)
+		c.Advance(time.Minute) // refilled to the top again
+		release(t, s, "a", lim, 0, 0)
+		if d := admit(t, s, "a", lim, 0, 0); d.RemainingRequests != 9 {
+			t.Fatalf("a bucket holds one minute and no more: %+v", d)
+		}
+	})
+}
+
+func TestReleaseOfALimitThatIsNotSetDoesNothing(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, s Store, _ *clock) {
+		lim := Limits{TokensPerMinute: 1000}
+		admit(t, s, "a", lim, 400, 0)
+		release(t, s, "a", lim, 400, 0)
+		if d := admit(t, s, "a", lim, 1, 0); !d.Allowed || d.RemainingRequests != -1 || d.RemainingTokens != 999 {
+			t.Fatalf("%+v", d)
 		}
 	})
 }
