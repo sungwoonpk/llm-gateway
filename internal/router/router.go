@@ -43,6 +43,11 @@ type Attempt struct {
 
 func (a Attempt) String() string { return a.Provider + ":" + a.Outcome }
 
+// skipped is true for entries that record a decision not to call, rather than a call.
+func (a Attempt) skipped() bool {
+	return a.Outcome == "circuit_open" || a.Outcome == "retry_budget_exhausted"
+}
+
 // Result describes how a request was served, or how it failed.
 type Result struct {
 	// Provider and Model are those of the target that answered. Empty when nothing did.
@@ -51,6 +56,17 @@ type Result struct {
 	// Fallback is true when a provider other than the first in the chain answered.
 	Fallback bool
 	Attempts []Attempt
+}
+
+// Calls is how many times a provider was actually called. Attempts also holds the providers that were skipped.
+func (r Result) Calls() int {
+	n := 0
+	for _, a := range r.Attempts {
+		if !a.skipped() {
+			n++
+		}
+	}
+	return n
 }
 
 // AttemptLog lists the attempts as "provider:outcome" strings.

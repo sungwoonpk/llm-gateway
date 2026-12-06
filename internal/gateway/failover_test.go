@@ -175,8 +175,8 @@ func TestTheBreakerStopsCallingADeadProviderAndLetsItBackIn(t *testing.T) {
 	}
 
 	resp := c.chat(keyA, askResilient)
-	if resp.StatusCode != 200 || resp.Header.Get("X-Gateway-Provider") != "mock2" || resp.Header.Get("X-Gateway-Attempts") != "2" {
-		t.Fatalf("status %d, headers %v", resp.StatusCode, resp.Header)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Gateway-Provider") != "mock2" || resp.Header.Get("X-Gateway-Attempts") != "1" {
+		t.Fatalf("status %d, headers %v: a provider that was skipped is not an attempt", resp.StatusCode, resp.Header)
 	}
 	if got := c.m1.Stats().Requests; got != 5 {
 		t.Fatalf("an open breaker must keep the dead provider out of the path, it saw %d", got)

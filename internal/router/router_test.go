@@ -734,6 +734,16 @@ func TestStatus(t *testing.T) {
 	}
 }
 
+func TestCallsCountsOnlyRealCalls(t *testing.T) {
+	r := Result{Attempts: []Attempt{{"a", "http_500"}, {"a", "circuit_open"}, {"a", "retry_budget_exhausted"}, {"b", "ok"}}}
+	if r.Calls() != 2 {
+		t.Fatalf("%d", r.Calls())
+	}
+	if (Result{}).Calls() != 0 {
+		t.Fatal("no attempts, no calls")
+	}
+}
+
 func TestAttemptString(t *testing.T) {
 	if got := (Attempt{"a", "ok"}).String(); got != "a:ok" {
 		t.Fatal(got)

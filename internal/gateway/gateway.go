@@ -293,7 +293,7 @@ func (g *Gateway) noteRouting(w http.ResponseWriter, in *info, res router.Result
 		in.provider = res.Provider
 		w.Header().Set("X-Gateway-Provider", res.Provider)
 	}
-	if n := len(res.Attempts); n > 0 {
+	if n := res.Calls(); n > 0 {
 		w.Header().Set("X-Gateway-Attempts", strconv.Itoa(n))
 	}
 }
