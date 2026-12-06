@@ -218,7 +218,8 @@ func (d *demo) run(m *mock.Mock) bool {
 	say("3. streamed request: %d, %d events, ends with [DONE]: %v, first token after %d ms", resp.StatusCode, events, sawDone, first.Milliseconds())
 	say("   %q", text.String())
 
-	// 4 to 6. Things the gateway refuses.
+	// 4. Things the gateway refuses.
+	say("4. requests the gateway refuses:")
 	for _, c := range []struct{ label, key, body string }{
 		{"wrong key", "lgw-not-a-key", `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`},
 		{"model the team may not use", "lgw-demo-intern-key", `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`},
@@ -239,7 +240,7 @@ func (d *demo) run(m *mock.Mock) bool {
 	}
 	say("   the provider saw %d chat requests, and none of the 3 refused ones", m.Stats().Requests)
 
-	// 7. The provider goes down. Milestone 1 has one provider per model, so the client gets an honest error.
+	// 5. The provider goes down. Milestone 1 has one provider per model, so the client gets an honest error.
 	m.SetFaults(mock.Faults{ErrorRate: 1, ErrorStatus: 503})
 	resp, err = d.call(http.MethodPost, "/v1/chat/completions", demoKey, `{"model":"smart","messages":[{"role":"user","content":"anyone there?"}]}`)
 	if err != nil {
@@ -252,6 +253,6 @@ func (d *demo) run(m *mock.Mock) bool {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&e)
 	_ = resp.Body.Close()
-	say("\n7. provider down: %d %s (one provider per model for now: fallback routing is the next milestone)", resp.StatusCode, e.Error.Code)
+	say("\n5. provider down: %d %s (one provider per model for now: fallback routing is the next milestone)", resp.StatusCode, e.Error.Code)
 	return true
 }

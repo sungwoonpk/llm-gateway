@@ -235,11 +235,12 @@ func TestDemoTellsTheTruth(t *testing.T) {
 		"2. plain request: 200, answered by mock-openai as model mock-large",
 		"3. streamed request: 200,",
 		"ends with [DONE]: true",
+		"4. requests the gateway refuses:",
 		"wrong key: 401 invalid_api_key",
 		"model the team may not use: 404 model_not_found",
 		"malformed request: 400 invalid_request_error",
 		"the provider saw 2 chat requests, and none of the 3 refused ones",
-		"7. provider down: 502 upstream_error",
+		"5. provider down: 502 upstream_error",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the demo output lacks %q:\n%s", want, text)
