@@ -889,8 +889,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (team, reason) (rate(llm_gateway_limited_total[1m]))",
-          "legendFormat": "{{team}} {{reason}}",
+          "expr": "sum by (team, key, reason) (rate(llm_gateway_limited_total[1m]))",
+          "legendFormat": "{{team}} {{key}} {{reason}}",
           "refId": "A"
         }
       ],

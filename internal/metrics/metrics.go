@@ -59,7 +59,7 @@ func New() *Metrics {
 	m.attemptDur = hist("upstream_attempt_duration_seconds", "How long one try of a provider took; for a stream, until its first chunk.", "provider")
 	m.breaker = prometheus.NewGaugeVec(prometheus.GaugeOpts(f("circuit_breaker_state", "0 closed, 1 open, 2 half open.")), []string{"provider"})
 	m.transition = counter("circuit_breaker_transitions_total", "Changes of a circuit breaker's state, by the state it changed to.", "provider", "to")
-	m.limited = counter("limited_total", "Requests refused by a team's limit: requests, tokens, budget, or unavailable (the limit store was down and the policy is deny).", "team", "reason")
+	m.limited = counter("limited_total", "Requests refused by a limit: requests, tokens, budget, or unavailable (the limit store was down and the policy is deny). The key label is the key whose own limit refused the request, and empty when the team's limit did.", "team", "key", "reason")
 
 	m.registry.MustRegister(
 		m.requests, m.duration, m.ttft, m.tokens, m.cost, m.fallbacks, m.inflight, m.attempts, m.attemptDur,
@@ -154,7 +154,9 @@ func (m *Metrics) BreakerChanged(provider string, state int, name string) {
 }
 
 // Limited records a request refused by a limit.
-func (m *Metrics) Limited(team, reason string) { m.limited.WithLabelValues(team, reason).Inc() }
+func (m *Metrics) Limited(team, key, reason string) {
+	m.limited.WithLabelValues(team, key, reason).Inc()
+}
 
 // Gauge registers a gauge whose value is read when Prometheus scrapes, for things that are state and not events.
 func (m *Metrics) Gauge(name, help string, value func() float64) {

@@ -51,7 +51,8 @@ type Gateway struct {
 
 	tel     *telemetry
 	limiter *limiter.Limiter
-	limits  map[string]limiter.Limits // by team name
+	limits  map[string]limiter.Limits   // by team name
+	keyLims map[identity]limiter.Limits // by team and key id, only for keys that have limits of their own
 	prices  map[priceKey]config.Price
 }
 
@@ -59,14 +60,15 @@ type Gateway struct {
 // and exist so that tests can control time and the wait between retries.
 func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logger, opts ...router.Option) (*Gateway, error) {
 	g := &Gateway{
-		cfg:    cfg,
-		routes: map[string]route{},
-		keys:   map[[sha256.Size]byte]identity{},
-		teams:  map[string]team{},
-		log:    log,
-		limits: map[string]limiter.Limits{},
-		tel:    newTelemetry(),
-		prices: map[priceKey]config.Price{},
+		cfg:     cfg,
+		routes:  map[string]route{},
+		keys:    map[[sha256.Size]byte]identity{},
+		teams:   map[string]team{},
+		log:     log,
+		limits:  map[string]limiter.Limits{},
+		keyLims: map[identity]limiter.Limits{},
+		tel:     newTelemetry(),
+		prices:  map[priceKey]config.Price{},
 		// Replaced by SetLimiter when the counters are shared through Redis.
 		limiter: limiter.New(limiter.Options{Log: log}),
 	}
@@ -103,13 +105,16 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 			allowed[a] = true
 		}
 		g.teams[t.Name] = team{allowed: allowed}
-		g.limits[t.Name] = limitsOf(t)
+		g.limits[t.Name] = limitsOf(t.Limits)
 		for _, k := range t.Keys {
 			raw, err := hex.DecodeString(k.SHA256)
 			if err != nil || len(raw) != sha256.Size {
 				return nil, fmt.Errorf("team %q key %q: bad sha256", t.Name, k.ID)
 			}
 			g.keys[[sha256.Size]byte(raw)] = identity{team: t.Name, keyID: k.ID}
+			if l := limitsOf(k.Limits); !l.Unlimited() {
+				g.keyLims[identity{team: t.Name, keyID: k.ID}] = l
+			}
 		}
 	}
 	g.mux = http.NewServeMux()
@@ -167,6 +172,8 @@ type info struct {
 	usage    *chat.Usage
 	ttft     time.Duration
 	errText  string
+	// limitedBy is "key" or "team" when one of their limits refused the request.
+	limitedBy string
 }
 
 type ctxKey struct{}
@@ -206,6 +213,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.usage != nil {
 		attrs = append(attrs, "prompt_tokens", in.usage.PromptTokens, "completion_tokens", in.usage.CompletionTokens)
+	}
+	if in.limitedBy != "" {
+		attrs = append(attrs, "limited_by", in.limitedBy)
 	}
 	if in.errText != "" {
 		attrs = append(attrs, "error", in.errText)
@@ -307,11 +317,11 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tk, est, ok := g.admit(w, r, in, id.team, req, rt)
+	adm, est, ok := g.admit(w, r, in, id, req, rt)
 	if !ok {
 		return
 	}
-	defer g.settle(tk, in, est) // runs when the answer is done, whichever way it ended
+	defer g.settle(adm, in, est) // runs when the answer is done, whichever way it ended
 
 	if req.Stream {
 		g.relayStream(w, r, in, req, rt)

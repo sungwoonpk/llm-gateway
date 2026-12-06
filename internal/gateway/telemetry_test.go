@@ -186,7 +186,7 @@ func TestARefusedRequestIsTracedAndNeverReachesAProvider(t *testing.T) {
 			t.Fatal("a refused request called a provider")
 		}
 	}
-	if !strings.Contains(o.scrape(), `llm_gateway_limited_total{reason="requests",team="team-a"} 1`) {
+	if !strings.Contains(o.scrape(), `llm_gateway_limited_total{key="",reason="requests",team="team-a"} 1`) {
 		t.Fatalf("the refusal is not counted:\n%s", o.scrape())
 	}
 }

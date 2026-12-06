@@ -39,17 +39,24 @@ func newLimited(t *testing.T, teamLimits string, lm *limiter.Limiter, faults moc
 // newLimitedModels builds the gateway and, before it serves anything, lets each setup function change it.
 func newLimitedModels(t *testing.T, models, teamLimits string, lm *limiter.Limiter, faults mock.Faults, clock *testClock, setup ...func(*Gateway)) *limitedGateway {
 	t.Helper()
+	teams := fmt.Sprintf(`[
+		{"name": "team-a", "limits": %s, "keys": [{"id": "a1", "sha256": %q}]},
+		{"name": "team-b", "keys": [{"id": "b1", "sha256": %q}]}
+	]`, teamLimits, HashKey(keyA), HashKey(keyB))
+	return newLimitedTeams(t, models, teams, lm, faults, clock, setup...)
+}
+
+// newLimitedTeams is newLimitedModels with the teams written out, for a test that needs keys with limits of their own.
+func newLimitedTeams(t *testing.T, models, teams string, lm *limiter.Limiter, faults mock.Faults, clock *testClock, setup ...func(*Gateway)) *limitedGateway {
+	t.Helper()
 	m := mock.New(mock.Options{Name: "mock1", Faults: faults})
 	up := httptest.NewServer(m)
 	t.Cleanup(up.Close)
 	raw := fmt.Sprintf(`{
 		"providers": [{"name": "mock1", "base_url": "http://127.0.0.1:1"}],
 		"models": %s,
-		"teams": [
-			{"name": "team-a", "limits": %s, "keys": [{"id": "a1", "sha256": %q}]},
-			{"name": "team-b", "keys": [{"id": "b1", "sha256": %q}]}
-		]
-	}`, models, teamLimits, HashKey(keyA), HashKey(keyB))
+		"teams": %s
+	}`, models, teams)
 	cfg, err := config.Parse([]byte(raw))
 	if err != nil {
 		t.Fatal(err)

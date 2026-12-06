@@ -49,7 +49,7 @@ func everything() *Metrics {
 	m.Attempt("p", "ok", time.Millisecond)
 	m.Skipped("p", "circuit_open")
 	m.BreakerChanged("p", 1, "open")
-	m.Limited("t", "requests")
+	m.Limited("t", "", "requests")
 	m.Gauge("limiter_degraded", "x", func() float64 { return 0 })
 	return m
 }
