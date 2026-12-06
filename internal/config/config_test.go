@@ -234,6 +234,9 @@ func TestChainsAreValidated(t *testing.T) {
 		"same target twice":        {strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"targets": [{"provider": "p1", "model": "m"}, {"provider": "p1", "model": "m"}]`, 1), "appear twice"},
 		"max tokens on openai":     {strings.Replace(valid(), `"base_url"`, `"default_max_tokens": 10, "base_url"`, 1), "default_max_tokens"},
 		"negative max tokens":      {strings.Replace(valid(), `"base_url"`, `"type": "anthropic", "default_max_tokens": -1, "base_url"`, 1), "default_max_tokens"},
+		"negative slow_after":      {strings.Replace(valid(), `"base_url"`, `"slow_after": "-1s", "base_url"`, 1), "positive"},
+		"slow_after past timeout":  {strings.Replace(valid(), `"base_url"`, `"request_timeout": "5s", "slow_after": "5s", "base_url"`, 1), "slow_after"},
+		"slow_after past default":  {strings.Replace(valid(), `"base_url"`, `"slow_after": "2m", "base_url"`, 1), "slow_after"},
 		"old single-provider form": {strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"provider": "p1", "model": "m"`, 1), "unknown field"},
 	}
 	for name, tc := range cases {
@@ -246,6 +249,17 @@ func TestChainsAreValidated(t *testing.T) {
 	same := strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"targets": [{"provider": "p1", "model": "m"}, {"provider": "p1", "model": "other"}]`, 1)
 	if _, err := Parse([]byte(same)); err != nil {
 		t.Fatalf("the same provider with a different model is a legitimate chain: %v", err)
+	}
+}
+
+func TestSlowAfterIsOptionalAndPerProvider(t *testing.T) {
+	c, err := Parse([]byte(valid()))
+	if err != nil || c.Providers[0].SlowAfter.Duration != 0 {
+		t.Fatalf("off by default: %v %v", err, c.Providers[0].SlowAfter)
+	}
+	c, err = Parse([]byte(strings.Replace(valid(), `"base_url"`, `"request_timeout": "10s", "slow_after": "2s", "base_url"`, 1)))
+	if err != nil || c.Providers[0].SlowAfter.Duration != 2*time.Second {
+		t.Fatalf("%v %v", err, c.Providers[0].SlowAfter)
 	}
 }
 

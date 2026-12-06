@@ -138,6 +138,10 @@ func (m *Metrics) Skipped(provider, reason string) {
 	m.attempts.WithLabelValues(provider, reason).Inc()
 }
 
+// Slow records a call that has waited longer than the provider's slow_after and was counted against its circuit breaker
+// while it is still running. It shares the attempts counter, under the outcome "slow".
+func (m *Metrics) Slow(provider string) { m.attempts.WithLabelValues(provider, "slow").Inc() }
+
 // BreakerState sets a provider's circuit breaker gauge without counting a transition, for the start.
 func (m *Metrics) BreakerState(provider string, state int) {
 	m.breaker.WithLabelValues(provider).Set(float64(state))

@@ -79,6 +79,13 @@ func (t *telemetry) Skipped(ctx context.Context, provider, reason string) {
 	}
 }
 
+func (t *telemetry) Slow(ctx context.Context, provider string) {
+	trace.SpanFromContext(ctx).AddEvent("provider call is slow", trace.WithAttributes(attribute.String("gen_ai.provider.name", provider)))
+	if t.metrics != nil {
+		t.metrics.Slow(provider)
+	}
+}
+
 // breakerChanged is called by the router when a circuit breaker changes state.
 func (t *telemetry) breakerChanged(provider string, to router.State) {
 	if t.metrics != nil {
