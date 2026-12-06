@@ -77,6 +77,7 @@ func New(o Options) *Mock {
 	}
 	m.mux = http.NewServeMux()
 	m.mux.HandleFunc("POST /v1/chat/completions", m.chat)
+	m.mux.HandleFunc("POST /v1/messages", m.messages)
 	m.mux.HandleFunc("GET /__mock/faults", m.getFaults)
 	m.mux.HandleFunc("PUT /__mock/faults", m.putFaults)
 	m.mux.HandleFunc("GET /__mock/stats", m.stats)
@@ -128,6 +129,43 @@ func (m *Mock) putFaults(w http.ResponseWriter, r *http.Request) {
 
 func (m *Mock) stats(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, m.Stats()) }
 
+// gate applies the faults that strike before any answer is written: a hang, latency, and an injected error, which is
+// written by writeErr so that each protocol reports it in its own shape. It returns the faults in force for the rest
+// of the request, and false when the request has already been dealt with.
+func (m *Mock) gate(w http.ResponseWriter, r *http.Request, writeErr func(status int, msg string)) (Faults, bool) {
+	m.mu.Lock()
+	f := m.faults
+	fail := f.ErrorRate > 0 && m.rng.Float64() < f.ErrorRate
+	jitter := 0
+	if f.JitterMs > 0 {
+		jitter = m.rng.IntN(f.JitterMs + 1)
+	}
+	m.mu.Unlock()
+
+	if f.Hang {
+		<-r.Context().Done()
+		return f, false
+	}
+	if d := time.Duration(f.LatencyMs+jitter) * time.Millisecond; d > 0 {
+		if !sleep(r, d) {
+			return f, false
+		}
+	}
+	if fail {
+		m.failed.Add(1)
+		status := f.ErrorStatus
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		if f.RetryAfterSeconds > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(f.RetryAfterSeconds))
+		}
+		writeErr(status, fmt.Sprintf("injected failure from %s", m.name))
+		return f, false
+	}
+	return f, true
+}
+
 type message struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
@@ -159,34 +197,10 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m.mu.Lock()
-	f := m.faults
-	fail := f.ErrorRate > 0 && m.rng.Float64() < f.ErrorRate
-	jitter := 0
-	if f.JitterMs > 0 {
-		jitter = m.rng.IntN(f.JitterMs + 1)
-	}
-	m.mu.Unlock()
-
-	if f.Hang {
-		<-r.Context().Done()
-		return
-	}
-	if d := time.Duration(f.LatencyMs+jitter) * time.Millisecond; d > 0 {
-		if !sleep(r, d) {
-			return
-		}
-	}
-	if fail {
-		m.failed.Add(1)
-		status := f.ErrorStatus
-		if status == 0 {
-			status = http.StatusInternalServerError
-		}
-		if f.RetryAfterSeconds > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(f.RetryAfterSeconds))
-		}
-		writeJSON(w, status, errorBody(fmt.Sprintf("injected failure from %s", m.name), "server_error"))
+	f, proceed := m.gate(w, r, func(status int, msg string) {
+		writeJSON(w, status, errorBody(msg, "server_error"))
+	})
+	if !proceed {
 		return
 	}
 
