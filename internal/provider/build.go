@@ -28,6 +28,11 @@ func Build(cfgs []config.Provider, getenv func(string) string) (map[string]chat.
 				Name: c.Name, BaseURL: c.BaseURL, APIKey: key,
 				RequestTimeout: c.RequestTimeout.Duration, StreamIdleTimeout: c.StreamIdleTimeout.Duration,
 			})
+		case config.ProviderTypeAnthropic:
+			out[c.Name] = NewAnthropic(AnthropicOptions{
+				Name: c.Name, BaseURL: c.BaseURL, APIKey: key, DefaultMaxTokens: c.DefaultMaxTokens,
+				RequestTimeout: c.RequestTimeout.Duration, StreamIdleTimeout: c.StreamIdleTimeout.Duration,
+			})
 		default:
 			errs = append(errs, fmt.Errorf("provider %q: unknown type %q", c.Name, c.Type))
 		}
