@@ -708,3 +708,32 @@ func TestClassify(t *testing.T) {
 		t.Fatalf("%d %s %s", status, code, msg)
 	}
 }
+
+func TestClientDisconnectOnAPlainRequestIsNotAnUpstreamFailure(t *testing.T) {
+	entered := make(chan struct{})
+	fp := fakeProvider{chat: func(ctx context.Context, _ *chat.Request, _ string) (*chat.Response, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, &chat.UpstreamError{Provider: "mock1", Err: ctx.Err()}
+	}}
+	h := fromProviders(t, 1<<20, map[string]chat.Provider{"mock1": fp}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.gw.URL+"/v1/chat/completions", strings.NewReader(ask))
+	req.Header.Set("Authorization", "Bearer "+keyA)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+	cancel()
+	<-done
+	waitForLogLines(t, h, 1)
+	logs := h.logs.String()
+	if !strings.Contains(logs, `"outcome":"client_gone"`) || strings.Contains(logs, "upstream_error") || strings.Contains(logs, `"level":"WARN"`) {
+		t.Fatalf("a client that left is not an upstream failure:\n%s", logs)
+	}
+}
