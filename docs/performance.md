@@ -32,7 +32,22 @@ The same run with `-fault '{"hang":true}'`, a provider that accepts requests and
 
 The success rate holds again, and the latency does not: every request sent while the provider hung waited the full 10 s `request_timeout` before the gateway gave up on it and moved to the second provider. The circuit breaker counts a failure when a request fails, and these requests did not fail until the timeout, so the breaker only opened about 10 seconds into the outage, and every request sent in those 10 seconds paid the timeout. A dashboard that only showed the success rate would look healthy through this. The latency panel shows it.
 
-This is a limit of the design and not something this milestone changes. A shorter `request_timeout` (it is per provider) lowers the cost, at the price of cutting off slow but healthy answers. A timeout for the first byte that is separate from the timeout for the whole request, and a breaker that counts slow calls, would help more; neither exists yet, see the [roadmap](roadmap.md).
+### With `slow_after`
+
+`slow_after` is a setting on a provider ([routing.md](routing.md#slow-calls)): a call that has waited that long for its answer is counted as a failure by the breaker while it is still running. The same 45-second hang, with `-slow-after` on both providers (one run of each, 50 requests a second, 2,250 requests):
+
+| `slow_after` | Outage phase p50 | Outage phase p99 | Whole run p90 | Whole run p99 | Sent to the second provider after the restore |
+|---|---|---|---|---|---|
+| off | 10.07 s | 10.08 s | 10.08 s | 10.08 s | 258 of 1000 |
+| 2 s | 74 ms | 10.08 s | 81 ms | 10.08 s | 309 |
+| 500 ms | 74 ms | 10.08 s | 80 ms | 10.07 s | 85 |
+| 200 ms | 74 ms | 10.08 s | 79 ms | 84 ms | 39 |
+
+Every request was still answered in every row. What changed is how many waited for the timeout. With `slow_after` off, every request sent in the first 10 seconds of the outage did. With it on, the breaker opens after `slow_after` plus a few calls, later requests skip the provider and are answered by the second one in the usual 74 ms, and the median of the outage is a normal answer. The requests that were already waiting when the breaker opened still wait for their own timeout: that is roughly `slow_after` times 50 a second, plus the five calls it takes to open the breaker, and it is why the p99 of the phase is still 10 s in every row, and why the p99 of the whole run only falls to 84 ms at 200 ms (fewer than 1% of 2,250 requests, which is about 22). A mock provider at 40 to 60 ms is what 200 ms is measured against: for a real model, whose normal time is seconds, `slow_after` has to be set much higher, and then it helps less.
+
+After the restore the provider is used again sooner with a shorter `slow_after`. This is presumably because a test call of the half-open breaker that turns slow reopens the breaker at once instead of holding it half-open for the whole timeout, so tests come more often; it was not measured separately.
+
+This leaves the requests already waiting with the full timeout. Starting the next provider in parallel when a call turns slow, and taking whichever answers first (hedging), would cut that as well, at the price of paying for two calls whenever one is slow. It is not built, see the [roadmap](roadmap.md).
 
 ## What the gateway adds
 
@@ -76,7 +91,7 @@ What was not measured, and what would change the picture:
 | To do this | Run |
 |---|---|
 | The outage under load, in one process | `make loadtest`, or `llm-gateway loadtest -self -rate 50 -duration 30s` |
-| The same with a provider that hangs | `llm-gateway loadtest -self -fault '{"hang":true}' -duration 45s -kill-at 10s -restore-at 25s` |
+| The same with a provider that hangs | `llm-gateway loadtest -self -fault '{"hang":true}' -duration 45s -kill-at 10s -restore-at 25s`, and again with `-slow-after 200ms` |
 | The overhead (about two and a half minutes) | `make bench` |
 | A quick check that the benchmark works | `llm-gateway bench -quick` |
 | The outage under load on the dashboard (needs Docker) | `make stack-up`, then `make failover`, with <http://127.0.0.1:3000> open |
@@ -86,4 +101,4 @@ What was not measured, and what would change the picture:
 
 ## Not verified
 
-The compose stack has not been run on the machine these numbers come from (Docker was not running). `scripts/check-failover.sh` was rehearsed here against real gateway and mock processes and a stand-in for Prometheus and Grafana that returns canned answers, including the cases where it must fail. Whether the dashboard's success-rate panel really stays at 0.99 or above through an outage on a real Prometheus is checked by the compose job in CI, and was not seen by me.
+The compose stack has not been run on the machine these numbers come from (Docker was not running). `scripts/check-failover.sh` was rehearsed here against real gateway and mock processes and a stand-in for Prometheus and Grafana that returns canned answers, including the cases where it must fail. Whether the dashboard's success-rate query really stays at 0.99 or above through an outage on a real Prometheus is checked by the compose job in CI, where it passed on its first run (the lowest value over the 10 points of the run was 1, the second provider answered 408 requests, the first provider's breaker opened twice). I read that from the CI log; I have not looked at the Grafana panels themselves, and the `slow_after` rows above were measured only with `loadtest -self`, not on the compose stack.

@@ -41,6 +41,7 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	restoreAt := fs.Duration("restore-at", 0, "when to bring it back (default: two thirds of the way in)")
 	fault := fs.String("fault", defaultKillBody, "the faults to put on the provider while it is down, as JSON")
 	bucket := fs.Duration("bucket", time.Second, "width of one line of the timeline")
+	slowAfter := fs.Duration("slow-after", 0, "with -self: the slow_after of both providers, 0 for off (see docs/routing.md)")
 	noTimeline := fs.Bool("no-timeline", false, "print only the phases")
 	minSuccess := fs.Float64("min-success", 0, "exit with status 1 when the success rate of the whole run or of any phase is below this, between 0 and 1")
 	if err := fs.Parse(args); err != nil {
@@ -76,7 +77,7 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		stack, err := startSelf(ctx, selfOptions{
 			OpenAI: mock.Faults{LatencyMs: 40, JitterMs: 20, ChunkDelayMs: 5},
 			Claude: mock.Faults{LatencyMs: 60, JitterMs: 20, ChunkDelayMs: 5},
-			Config: loadtestConfig,
+			Config: func(o, c string) string { return loadtestConfig(o, c, *slowAfter) },
 		})
 		if err != nil {
 			fmt.Fprintln(stderr, "loadtest:", err)
@@ -151,19 +152,23 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 
 // loadtestConfig is the gateway the load test starts for itself: two providers behind one alias, with a team whose
 // limits are far above the load, so the limiter is in the path without ever refusing.
-func loadtestConfig(openaiAddr, claudeAddr string) string {
+func loadtestConfig(openaiAddr, claudeAddr string, slowAfter time.Duration) string {
+	slow := ""
+	if slowAfter > 0 {
+		slow = fmt.Sprintf(`, "slow_after": %q`, slowAfter.String())
+	}
 	return fmt.Sprintf(`{
 		"routing": {"breaker_failures": 5, "breaker_open_for": "5s", "backoff_initial": "20ms", "backoff_max": "100ms"},
 		"providers": [
-			{"name": "mock-openai", "base_url": "http://%s/v1", "request_timeout": "10s", "stream_idle_timeout": "10s"},
-			{"name": "mock-anthropic", "type": "anthropic", "base_url": "http://%s", "request_timeout": "10s", "stream_idle_timeout": "10s"}
+			{"name": "mock-openai", "base_url": "http://%s/v1", "request_timeout": "10s", "stream_idle_timeout": "10s"%s},
+			{"name": "mock-anthropic", "type": "anthropic", "base_url": "http://%s", "request_timeout": "10s", "stream_idle_timeout": "10s"%s}
 		],
 		"models": [{"alias": "smart", "targets": [
 			{"provider": "mock-openai", "model": "mock-large", "price": {"input_per_million_usd": 2.5, "output_per_million_usd": 10}},
 			{"provider": "mock-anthropic", "model": "mock-claude", "price": {"input_per_million_usd": 3, "output_per_million_usd": 15}}]}],
 		"teams": [{"name": "load", "limits": {"requests_per_minute": 6000000, "tokens_per_minute": 2000000000, "budget_usd": 1000000},
 			"keys": [{"id": "loadtest", "sha256": %q}]}]
-	}`, openaiAddr, claudeAddr, gateway.HashKey(loadKey))
+	}`, openaiAddr, slow, claudeAddr, slow, gateway.HashKey(loadKey))
 }
 
 // mockAdmin changes the faults of a running mock provider over HTTP, the same way whoever runs the stack would.

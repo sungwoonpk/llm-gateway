@@ -38,6 +38,12 @@ func (o *recorder) Skipped(_ context.Context, provider, reason string) {
 	o.mu.Unlock()
 }
 
+func (o *recorder) Slow(_ context.Context, provider string) {
+	o.mu.Lock()
+	o.events = append(o.events, "slow "+provider)
+	o.mu.Unlock()
+}
+
 func (o *recorder) log() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()

@@ -120,6 +120,10 @@ type Provider struct {
 	APIKeyEnv         string   `json:"api_key_env"`
 	RequestTimeout    Duration `json:"request_timeout"`
 	StreamIdleTimeout Duration `json:"stream_idle_timeout"`
+	// SlowAfter, when above zero, makes the circuit breaker count a call as a failure as soon as it has been waiting
+	// that long for an answer (for a stream, for its first chunk), without waiting for it to end. The call itself is
+	// left running. It is off by default because only the operator knows how long this provider normally takes.
+	SlowAfter Duration `json:"slow_after"`
 	// DefaultMaxTokens is used for type "anthropic" when the client sets no limit, because that API requires one.
 	DefaultMaxTokens int `json:"default_max_tokens"`
 }
@@ -328,6 +332,9 @@ func (c *Config) Validate() error {
 		}
 		if p.Type != ProviderTypeOpenAI && p.Type != ProviderTypeAnthropic {
 			bad("%s: unknown type %q (supported: %q, %q)", where, p.Type, ProviderTypeOpenAI, ProviderTypeAnthropic)
+		}
+		if p.SlowAfter.Duration >= p.RequestTimeout.Duration && p.SlowAfter.Duration > 0 {
+			bad("%s: slow_after must be shorter than request_timeout (%s), or left out", where, p.RequestTimeout.Duration)
 		}
 		if p.DefaultMaxTokens < 0 || (p.DefaultMaxTokens > 0 && p.Type != ProviderTypeAnthropic) {
 			bad("%s: default_max_tokens must not be negative, and only applies to type %q", where, ProviderTypeAnthropic)

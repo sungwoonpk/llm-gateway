@@ -24,7 +24,7 @@ Status: all five milestones of the [roadmap](docs/roadmap.md) are done. Under lo
 - Relays `POST /v1/chat/completions`, plain and streamed, and passes unknown request fields through untouched.
 - Gives each model alias a chain of providers. The first answers while it is healthy, the others take over when it is not.
 - Speaks the OpenAI protocol (also Ollama and anything that copies it) and the Anthropic Messages API, translated both ways, streams included.
-- Retries with jittered backoff, honours `Retry-After`, stops calling a provider that keeps failing, and lets one test request through to see when it is back.
+- Retries with jittered backoff, honours `Retry-After`, stops calling a provider that keeps failing (or, with `slow_after`, keeps hanging), and lets one test request through to see when it is back.
 - Authenticates team keys stored as SHA-256 hashes, with a model allow-list per team.
 - Limits each team's requests and tokens per minute and its dollars per day or month, in memory or through Redis so that several instances share one limit, and answers 429 with the headers OpenAI's clients read.
 - Translates failures into honest statuses (429, 502, 503, 504, 400) and never leaks provider credentials.

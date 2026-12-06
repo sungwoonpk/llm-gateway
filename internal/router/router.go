@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
@@ -18,6 +19,9 @@ type Target struct {
 	Provider chat.Provider
 	Name     string
 	Model    string
+	// SlowAfter, when above zero, is how long a call may wait for its answer before the circuit breaker counts it as a
+	// failure. The call is not cancelled. See Router.attemptWithSlowCheck.
+	SlowAfter time.Duration
 }
 
 // Policy is how hard the router tries.
@@ -129,6 +133,7 @@ type Router struct {
 	sleep  func(context.Context, time.Duration) error
 	rand   func() float64
 	obs    Observer
+	after  func(d time.Duration, f func()) (stop func() bool)
 }
 
 // Observer is told about every try of a provider, so that it can time it, count it and trace it. It is how a trace gets
@@ -141,6 +146,9 @@ type Observer interface {
 	AttemptStart(ctx context.Context, provider, model string) (context.Context, func(outcome string))
 	// Skipped is called when a provider was not called: "circuit_open" or "retry_budget_exhausted".
 	Skipped(ctx context.Context, provider, reason string)
+	// Slow is called when a call has waited longer than the provider's slow_after and was counted against its breaker.
+	// The call is still running, and AttemptStart's function will be called for it as usual.
+	Slow(ctx context.Context, provider string)
 }
 
 // Option changes how a Router behaves, for tests and for observing it.
@@ -152,6 +160,13 @@ type config struct {
 	rand     func() float64
 	onChange func(provider string, from, to State)
 	observer Observer
+	afterFn  func(d time.Duration, f func()) (stop func() bool)
+}
+
+// WithAfterFunc replaces the timer behind the slow-call check: it must run f once, after d, unless stop is called
+// first, and stop must report whether it prevented that.
+func WithAfterFunc(f func(d time.Duration, fn func()) (stop func() bool)) Option {
+	return func(c *config) { c.afterFn = f }
 }
 
 // WithObserver registers an Observer.
@@ -175,11 +190,12 @@ func OnBreakerChange(f func(provider string, from, to State)) Option {
 
 // New builds a router for the named providers.
 func New(policy Policy, providers []string, opts ...Option) *Router {
-	c := &config{now: time.Now, sleep: sleepContext, rand: rand.Float64} // #nosec G404 -- jitter, not security
+	c := &config{now: time.Now, sleep: sleepContext, rand: rand.Float64, // #nosec G404 -- jitter, not security
+		afterFn: func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop }}
 	for _, o := range opts {
 		o(c)
 	}
-	r := &Router{policy: policy, state: make(map[string]*providerState, len(providers)), sleep: c.sleep, rand: c.rand, obs: c.observer}
+	r := &Router{policy: policy, state: make(map[string]*providerState, len(providers)), sleep: c.sleep, rand: c.rand, obs: c.observer, after: c.afterFn}
 	for _, name := range providers {
 		var onChange func(from, to State)
 		if c.onChange != nil {
@@ -406,7 +422,7 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			total++
 
 			actx, end := r.attemptStart(ctx, t)
-			err := attempt(actx, t)
+			slow, err := r.attemptWithSlowCheck(actx, t, st.breaker, attempt)
 			if err == nil {
 				onSuccess(st.breaker)
 				end("ok")
@@ -427,7 +443,10 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			case healthOK:
 				st.breaker.Success()
 			case healthFail:
-				st.breaker.Failure()
+				// A call that was already counted as a failure for being slow is not counted twice for how it ended.
+				if !slow {
+					st.breaker.Failure()
+				}
 			default:
 				st.breaker.Ignore()
 			}
@@ -472,6 +491,42 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 		}
 	}
 	return r.exhausted(res, ex, targets), ex
+}
+
+// attemptWithSlowCheck makes the call, and if the target has a slow_after and the call is still waiting for its answer
+// when that time has passed, counts it once as a failure against the provider's circuit breaker, without cancelling it.
+// That is what lets a provider that hangs be given up on after slow_after instead of after the whole timeout: the
+// breaker opens when enough calls have been waiting that long, and later requests skip the provider at once. The
+// requests already waiting still wait for their own timeout. It reports whether the call was counted, so that the
+// caller does not count its end a second time.
+func (r *Router) attemptWithSlowCheck(ctx context.Context, t Target, b *Breaker, attempt func(context.Context, Target) error) (slow bool, err error) {
+	if t.SlowAfter <= 0 {
+		return false, attempt(ctx, t)
+	}
+	var mu sync.Mutex
+	finished, fired := false, false
+	stop := r.after(t.SlowAfter, func() {
+		mu.Lock()
+		if finished {
+			mu.Unlock()
+			return
+		}
+		fired = true
+		// Still under the lock, so that the end of the call cannot be judged between the decision to count it and the
+		// count: a half-open breaker that has just been closed by a late success must not be reopened by this.
+		b.Failure()
+		mu.Unlock()
+		if r.obs != nil {
+			r.obs.Slow(ctx, t.Name)
+		}
+	})
+	err = attempt(ctx, t)
+	stop()
+	mu.Lock()
+	finished = true
+	slow = fired
+	mu.Unlock()
+	return slow, err
 }
 
 // attemptStart tells the observer, if there is one, that a provider is about to be called.

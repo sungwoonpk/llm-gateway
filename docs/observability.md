@@ -43,7 +43,7 @@ Useful queries:
 | How many requests are answered? | `sum(rate(llm_gateway_requests_total{status=~"2.."}[1m])) / sum(rate(llm_gateway_requests_total[1m]))` |
 | p99 latency | `histogram_quantile(0.99, sum by (le) (rate(llm_gateway_request_duration_seconds_bucket[1m])))` |
 | Which provider is answering? | `sum by (provider) (rate(llm_gateway_requests_total{status="200"}[1m]))` |
-| Is a provider failing? | `sum by (provider, outcome) (rate(llm_gateway_upstream_attempts_total[1m]))` |
+| Is a provider failing? | `sum by (provider, outcome) (rate(llm_gateway_upstream_attempts_total[1m]))` (the outcome `slow` is a call that waited longer than the provider's `slow_after`, see [routing.md](routing.md#slow-calls)) |
 | What does a team cost per hour? | `sum by (team) (rate(llm_gateway_cost_usd_total[5m])) * 3600` |
 | Who is being refused? | `sum by (team, reason) (rate(llm_gateway_limited_total[1m]))` |
 
