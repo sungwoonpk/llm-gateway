@@ -47,7 +47,27 @@ Every request was still answered in every row. What changed is how many waited f
 
 After the restore the provider is used again sooner with a shorter `slow_after`. This is presumably because a test call of the half-open breaker that turns slow reopens the breaker at once instead of holding it half-open for the whole timeout, so tests come more often; it was not measured separately.
 
-This leaves the requests already waiting with the full timeout. Starting the next provider in parallel when a call turns slow, and taking whichever answers first (hedging), would cut that as well, at the price of paying for two calls whenever one is slow. It is not built, see the [roadmap](roadmap.md).
+### With hedging
+
+`slow_after` leaves the requests that were already waiting with the full timeout. With `hedge` on as well ([routing.md](routing.md#hedging)), a call that turns slow also starts a call to the next provider, and the first to answer is used. The same 45-second hang (one run of each, 2,250 requests, all answered):
+
+| Setting | Outage phase p50 | Outage phase p99 | Whole run p99 | Slowest request |
+|---|---|---|---|---|
+| `slow_after` 200 ms, no hedge | 74 ms | 10.08 s | 84 ms | 10.08 s |
+| `slow_after` 200 ms, `hedge` | 73 ms | 277 ms | 82 ms | 284 ms |
+| `slow_after` 2 s, `hedge` | 74 ms | 2.08 s | 2.08 s | 2.09 s |
+| `slow_after` 200 ms, `hedge`, streamed | 136 ms | 341 ms | 153 ms | 361 ms |
+
+The slowest request of the run falls from the whole 10 s timeout to a little more than `slow_after` plus a normal answer: the requests that were already waiting when the breaker opened are now answered by the second provider after `slow_after`, not after the timeout. (The streamed run's normal answer is longer, 116 ms against 53 ms, because a stream takes longer to finish.) In that streamed run the providers received 2,266 calls for 2,250 requests: the hedges cost 16 extra calls, because once the breaker had opened nothing was waiting to be hedged any more.
+
+What a hedge costs when nothing is wrong is the other side. One provider, healthy, answering in 40 to 60 ms, with `slow_after` at 50 ms so that about half of its calls count as slow (1,000 requests, one run of each):
+
+| Setting | Calls the provider received | Whole run p50 / p99 |
+|---|---|---|
+| `slow_after` 50 ms, no hedge | 1,000 | 52 ms / 62 ms |
+| `slow_after` 50 ms, `hedge` | 1,095 | 52 ms / 62 ms |
+
+Half of the calls were slow and only 95 were hedged: the retry budget (a tenth of the traffic to the slow provider) is what stopped the rest, which is its job. The hedges bought nothing here, since the second provider was not faster, and they added 9.5% more calls. On a real provider that is 9.5% more money for nothing, which is why hedging is off by default and why `slow_after` has to sit above what the provider normally takes.
 
 ## What the gateway adds
 
@@ -91,7 +111,7 @@ What was not measured, and what would change the picture:
 | To do this | Run |
 |---|---|
 | The outage under load, in one process | `make loadtest`, or `llm-gateway loadtest -self -rate 50 -duration 30s` |
-| The same with a provider that hangs | `llm-gateway loadtest -self -fault '{"hang":true}' -duration 45s -kill-at 10s -restore-at 25s`, and again with `-slow-after 200ms` |
+| The same with a provider that hangs | `llm-gateway loadtest -self -fault '{"hang":true}' -duration 45s -kill-at 10s -restore-at 25s`, and again with `-slow-after 200ms`, and with `-slow-after 200ms -hedge` |
 | The overhead (about two and a half minutes) | `make bench` |
 | A quick check that the benchmark works | `llm-gateway bench -quick` |
 | The outage under load on the dashboard (needs Docker) | `make stack-up`, then `make failover`, with <http://127.0.0.1:3000> open |

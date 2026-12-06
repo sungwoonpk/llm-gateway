@@ -68,6 +68,7 @@ Metrics and traces, both off unless configured. See [observability.md](observabi
 | `request_timeout` | `60s` | Whole-call limit for a plain request, and the wait for response headers on a streamed one. |
 | `stream_idle_timeout` | `30s` | Longest silence between two chunks of a streamed answer. |
 | `slow_after` | off | Optional, shorter than `request_timeout`. A call still waiting for its answer after this long (for a stream, for its first chunk) is counted once as a failure by the circuit breaker, and left running. A provider that hangs then opens the breaker after `slow_after` and not after the whole timeout. Set it above the longest time this provider normally takes, or healthy slow answers will open the breaker: for plain requests that is the whole generation, so it suits streams and short answers best. See [routing.md](routing.md#slow-calls). |
+| `hedge` | `false` | Needs `slow_after`. When a call to this provider turns slow, also start a call to the next provider in the chain; the first to answer is used and the other is cancelled. It costs a second call whenever the slow one was only slow, so it is off by default. See [routing.md](routing.md#hedging). |
 | `default_max_tokens` | `4096` | Only for `anthropic`: the limit used when the client sets none, because that API requires one. |
 
 Keys are never read from this file, so the file can be committed.
