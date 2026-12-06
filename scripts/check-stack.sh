@@ -51,9 +51,9 @@ wait_for "breakers are reported" has_series 'llm_gateway_circuit_breaker_state{p
 
 # Grafana: provisioned from files, nothing clicked.
 wait_for "the dashboard is provisioned" sh -c "curl -fsS '$grafana/api/dashboards/uid/llm-gateway' | grep -q '\"title\":\"LLM Gateway\"'"
-for ds in prometheus tempo; do
-  wait_for "grafana reaches the $ds datasource" sh -c "curl -fsS -u admin:admin '$grafana/api/datasources/uid/$ds/health' | grep -q '\"status\":\"OK\"'"
-done
+# Grafana's health endpoint is not implemented for the Tempo datasource, so Tempo is checked below by asking for a trace
+# through Grafana's own proxy to it.
+wait_for "grafana reaches the prometheus datasource" sh -c "curl -fsS -u admin:admin '$grafana/api/datasources/uid/prometheus/health' | grep -q '\"status\":\"OK\"'"
 # Every panel's first query, asked through Grafana's own datasource proxy, must succeed (an empty result is fine).
 queries=$(curl -fsS "$grafana/api/dashboards/uid/llm-gateway" | grep -o '"expr":"[^"]*"' | sed 's/^"expr":"//; s/"$//' | sort -u)
 [ -n "$queries" ] || fail "no queries found in the dashboard"
@@ -70,4 +70,5 @@ grep -q 'POST /v1/chat/completions' trace.json || fail "the request span is not 
 grep -q 'limiter.admit' trace.json || fail "the limiter span is not in the trace"
 if grep -q 'hello from the stack check' trace.json || grep -q "$key" trace.json; then fail "the trace contains the prompt or the key"; fi
 echo "ok: the trace is in tempo, without the prompt"
+wait_for "grafana reaches tempo through its datasource and finds the trace" sh -c "curl -fsS -u admin:admin '$grafana/api/datasources/proxy/uid/tempo/api/traces/$trace' | grep -q provider.call"
 echo "stack ok"
