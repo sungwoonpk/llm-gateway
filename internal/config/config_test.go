@@ -145,3 +145,22 @@ func TestDurationRoundTrip(t *testing.T) {
 		t.Fatalf("%s %v", b, err)
 	}
 }
+
+// The example file is documentation, and documentation that stops loading is worse than none.
+func TestTheExampleConfigurationLoads(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "examples", "gateway.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	filled := strings.Replace(string(b), "REPLACE-WITH-THE-OUTPUT-OF-keygen", hashA, 1)
+	if filled == string(b) {
+		t.Fatal("the placeholder for the key hash has changed")
+	}
+	if _, err := Parse([]byte(filled)); err != nil {
+		t.Fatal(err)
+	}
+	// Left as it is, the placeholder must be refused: a copied example must not start with a usable key.
+	if _, err := Parse(b); err == nil || !strings.Contains(err.Error(), "64 lower-case hex") {
+		t.Fatalf("the unedited example should be refused: %v", err)
+	}
+}

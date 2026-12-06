@@ -1,0 +1,18 @@
+{
+  "listen": "127.0.0.1:8080",
+  "providers": [
+    { "name": "mock-openai", "base_url": "http://127.0.0.1:9001/v1" },
+    { "name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "request_timeout": "120s" }
+  ],
+  "models": [
+    { "alias": "smart", "provider": "mock-openai", "model": "mock-large" },
+    { "alias": "cheap", "provider": "mock-openai", "model": "mock-small" },
+    { "alias": "local", "provider": "ollama", "model": "llama3.2" }
+  ],
+  "teams": [
+    {
+      "name": "search",
+      "keys": [{ "id": "example", "sha256": "REPLACE-WITH-THE-OUTPUT-OF-keygen" }]
+    }
+  ]
+}
