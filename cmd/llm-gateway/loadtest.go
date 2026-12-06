@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sungwoonpk/llm-gateway/internal/gateway"
@@ -169,6 +170,10 @@ func loadtestConfig(openaiAddr, claudeAddr string) string {
 type mockAdmin struct {
 	base   string
 	client *http.Client
+
+	// take and restore run on the load generator's event goroutines, so a restore that starts while a slow take is
+	// still going must wait for it and find what it saved.
+	mu     sync.Mutex
 	before []byte // the faults the mock had before it was taken down
 }
 
@@ -191,6 +196,8 @@ func (m *mockAdmin) do(ctx context.Context, method string, body []byte) ([]byte,
 
 // take remembers the mock's faults and replaces them.
 func (m *mockAdmin) take(ctx context.Context, faults []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	before, err := m.do(ctx, http.MethodGet, nil)
 	if err != nil {
 		return err
@@ -202,6 +209,8 @@ func (m *mockAdmin) take(ctx context.Context, faults []byte) error {
 
 // restore puts back what take found.
 func (m *mockAdmin) restore(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.before == nil {
 		return errors.New("nothing to restore: the provider was never taken down")
 	}

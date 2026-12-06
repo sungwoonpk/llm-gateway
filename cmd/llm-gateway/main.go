@@ -17,6 +17,7 @@ Usage:
   llm-gateway mock   [-addr ADDR] [-name NAME] ...     run a mock provider that can be made to fail
   llm-gateway keygen [-id NAME]                        make an API key and the hash to put in the config
   llm-gateway demo                                     start a mock provider and a gateway, send a few requests
+  llm-gateway bench                                    measure what the gateway adds to a request (p50, p90, p99)
   llm-gateway loadtest [-self] [-url URL] [-kill URL]  send load, take a provider down and up, show the success rate
 
 Run a command with -h for its options.
@@ -47,6 +48,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return demoCmd(ctx, rest, stdout, stderr)
 	case "loadtest":
 		return loadtestCmd(ctx, rest, stdout, stderr)
+	case "bench":
+		return benchCmd(ctx, rest, stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0

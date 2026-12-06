@@ -50,6 +50,7 @@ type Summary struct {
 	P90, P99   time.Duration
 	Max        time.Duration
 	TTFBP50    time.Duration
+	TTFBP90    time.Duration
 	TTFBP99    time.Duration
 }
 
@@ -91,7 +92,7 @@ func Summarize(samples []Sample) Summary {
 		s.Min, s.Max = lat[0], lat[len(lat)-1]
 	}
 	s.P50, s.P90, s.P99 = Percentile(lat, 50), Percentile(lat, 90), Percentile(lat, 99)
-	s.TTFBP50, s.TTFBP99 = Percentile(ttfb, 50), Percentile(ttfb, 99)
+	s.TTFBP50, s.TTFBP90, s.TTFBP99 = Percentile(ttfb, 50), Percentile(ttfb, 90), Percentile(ttfb, 99)
 	return s
 }
 

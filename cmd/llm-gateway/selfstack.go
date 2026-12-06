@@ -25,8 +25,9 @@ type selfOptions struct {
 	Config func(openaiAddr, claudeAddr string) string
 	// Log receives the gateway's access log as JSON lines. Nil discards it.
 	Log io.Writer
-	// Setup may change the gateway before it serves, for example to give it a limiter.
-	Setup func(*gateway.Gateway) error
+	// Setup may change the gateway before it serves, for example to turn on telemetry. The function it returns, if
+	// any, runs when the stack stops.
+	Setup func(ctx context.Context, cfg *config.Config, gw *gateway.Gateway) (stop func(), err error)
 }
 
 // selfStack is a running topology.
@@ -35,8 +36,9 @@ type selfStack struct {
 	Gateway                             *gateway.Gateway
 	OpenAI, Claude                      *mock.Mock
 
-	stop context.CancelFunc
-	done chan struct{}
+	stop      context.CancelFunc
+	stopSetup func()
+	done      chan struct{}
 }
 
 func startSelf(ctx context.Context, o selfOptions) (*selfStack, error) {
@@ -75,8 +77,9 @@ func startSelf(ctx context.Context, o selfOptions) (*selfStack, error) {
 		closeAll()
 		return nil, err
 	}
+	var stopSetup func()
 	if o.Setup != nil {
-		if err := o.Setup(gw); err != nil {
+		if stopSetup, err = o.Setup(ctx, cfg, gw); err != nil {
 			closeAll()
 			return nil, err
 		}
@@ -87,7 +90,7 @@ func startSelf(ctx context.Context, o selfOptions) (*selfStack, error) {
 	ctx, stop := context.WithCancel(ctx)
 	s := &selfStack{
 		GatewayAddr: lnGateway.Addr().String(), OpenAIAddr: lnOpenAI.Addr().String(), ClaudeAddr: lnClaude.Addr().String(),
-		Gateway: gw, OpenAI: openai, Claude: claude, stop: stop, done: make(chan struct{}, 3),
+		Gateway: gw, OpenAI: openai, Claude: claude, stop: stop, stopSetup: stopSetup, done: make(chan struct{}, 3),
 	}
 	for _, x := range []struct {
 		ln net.Listener
@@ -103,6 +106,9 @@ func (s *selfStack) Stop() {
 	s.stop()
 	for range 3 {
 		<-s.done
+	}
+	if s.stopSetup != nil {
+		s.stopSetup()
 	}
 }
 
