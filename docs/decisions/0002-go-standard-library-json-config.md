@@ -1,6 +1,6 @@
 # 0002. Go, the standard library, and a JSON configuration file
 
-> Amended by [decision 0012](0012-redis-for-shared-limits.md): since milestone 3 there are two dependencies, a Redis client and, for tests, miniredis. Everything else below still holds.
+> Amended by [decision 0012](0012-redis-for-shared-limits.md) (a Redis client, and miniredis for tests) and by [0014](0014-metrics-and-their-labels.md) and [0015](0015-traces-with-opentelemetry.md) (the Prometheus client and OpenTelemetry). Each dependency has its own decision. The proxy itself, the routing and the configuration are still the standard library, and everything else below still holds.
 
 ## Decision
 

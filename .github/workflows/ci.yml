@@ -238,3 +238,23 @@ jobs:
           redis=$(docker ps --filter ancestor=redis:7 --format '{{.ID}}' | head -1)
           [ -n "$redis" ]
           REDIS_STOP="docker stop $redis" REDIS_START="docker start $redis" sh scripts/two-instances.sh
+
+  compose:
+    name: The compose stack works end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: The compose file is valid
+        run: docker compose -f examples/compose/compose.yaml config -q
+      - name: Start the stack
+        run: docker compose -f examples/compose/compose.yaml up -d --build
+      - name: Gateway, Prometheus, Grafana and Tempo, checked from outside
+        run: sh scripts/check-stack.sh
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -f examples/compose/compose.yaml logs --no-color --tail 80
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f examples/compose/compose.yaml down -v
+

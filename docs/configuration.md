@@ -46,6 +46,17 @@ Where the per-team counters are kept, and what to do when that store is down. Ev
 | `retry_redis_after` | `2s` | How long a failed Redis is left alone before one request tries it again. |
 | `default_max_output_tokens` | 1024 | The answer length assumed for a request that sets none, when estimating what to reserve. |
 
+## observability
+
+Metrics and traces, both off unless configured. See [observability.md](observability.md).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `metrics_listen` | none | `host:port` on which `GET /metrics` serves Prometheus metrics. A listener of its own, and the configuration refuses the same address as `listen`: the page names teams and models and is not for clients. |
+| `tracing.otlp_endpoint` | none | Base URL of an OTLP/HTTP receiver, such as `http://tempo:4318`. Spans are posted to its `/v1/traces`. A `tracing` block without it is refused. |
+| `tracing.service_name` | `llm-gateway` | |
+| `tracing.sample_ratio` | 1 | Share of new traces kept, 0 to 1. A request that arrives with a trace its caller already decided on follows the caller. |
+
 ## providers
 
 | Field | Default | Meaning |

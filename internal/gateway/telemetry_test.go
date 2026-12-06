@@ -115,12 +115,12 @@ func TestNoPromptAndNoKeyEverReachesASpan(t *testing.T) {
 		var all strings.Builder
 		all.WriteString(s.Name())
 		for _, kv := range s.Attributes() {
-			all.WriteString(" " + string(kv.Key) + "=" + kv.Value.Emit())
+			all.WriteString(" " + string(kv.Key) + "=" + kv.Value.String())
 		}
 		for _, e := range s.Events() {
 			all.WriteString(" " + e.Name)
 			for _, kv := range e.Attributes {
-				all.WriteString(" " + kv.Value.Emit())
+				all.WriteString(" " + kv.Value.String())
 			}
 		}
 		for _, secret := range []string{"what is a gateway", keyA, "not-a-key", "someone@example.com"} {

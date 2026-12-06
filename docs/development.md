@@ -1,6 +1,6 @@
 # Development
 
-Needs Go 1.26 or newer. The only dependencies are a Redis client and, for tests, miniredis ([decision 0012](decisions/0012-redis-for-shared-limits.md)); `go` downloads them on first use.
+Needs Go 1.26 or newer. The dependencies are a Redis client and miniredis for tests ([0012](decisions/0012-redis-for-shared-limits.md)), the Prometheus client ([0014](decisions/0014-metrics-and-their-labels.md)) and OpenTelemetry ([0015](decisions/0015-traces-with-opentelemetry.md)); `go` downloads them on first use.
 
 | To do this | Run |
 |---|---|
@@ -10,6 +10,7 @@ Needs Go 1.26 or newer. The only dependencies are a Redis client and, for tests,
 | See total coverage | `make cover` |
 | Run every check CI runs on the code | `make check` |
 | Watch the whole thing work | `make demo` |
+| Start the gateway with Redis, Prometheus, Tempo and Grafana (needs Docker) | `make stack-up`, then `make traffic`, then open <http://127.0.0.1:3000>; `make stack-down` removes it |
 
 `make lint` and `make vuln` need `staticcheck`, `errcheck`, `gosec` and `govulncheck`: `go install` each of `honnef.co/go/tools/cmd/staticcheck`, `github.com/kisielk/errcheck`, `github.com/securego/gosec/v2/cmd/gosec` and `golang.org/x/vuln/cmd/govulncheck`.
 
@@ -23,6 +24,7 @@ Needs Go 1.26 or newer. The only dependencies are a Redis client and, for tests,
 | The demo shows what it claims | `llm-gateway demo` runs and its output shows the outage, the failover, the breaker opening and closing, the 503 when everything is down, a rate limit refusing before a provider is reached, and a budget running out. |
 | Separate processes | Two mocks and the gateway start as three processes. A request goes through with a generated key and a wrong key is refused. The first provider is taken down over HTTP: the same request is answered by the second, through the Anthropic translation, for a plain and a streamed request. SIGTERM stops the gateway with exit code 0. |
 | Two gateways share one limit | `scripts/two-instances.sh` against a real Redis in a service container: two gateway processes share a team's limit of 10 a minute (30 requests alternated between them let 10 through), the Redis container is stopped and both keep serving by their own counters, then it is started and a gateway goes back to it. |
+| The compose stack works end to end | `docker compose up` builds the image and starts the gateway, two mocks, Redis, Prometheus, Tempo and Grafana, and `scripts/check-stack.sh` checks it from outside: a request is answered and its trace id echoed, Prometheus scrapes the gateway and has the series, Grafana has the provisioned dashboard and both datasources, every query of the dashboard runs, and Tempo has the trace of the request, with no prompt in it. |
 | CodeQL | Static analysis. |
 
 ## Testing approach
@@ -43,6 +45,14 @@ LLM_GATEWAY_TEST_REDIS=127.0.0.1:6379 go test ./internal/limiter
 ```
 
 Time is injected, so refills are tested without waiting: the Redis store takes a clock option that replaces the server's clock, for tests only. Two instances sharing a limit are tested in `cmd/llm-gateway` with two `serve` runs and one miniredis, and across real processes by `scripts/two-instances.sh`. Outside CI the script needs `REDIS_ADDR` and two commands that stop and start that Redis (`REDIS_STOP`, `REDIS_START`); it was first rehearsed against a stand-alone miniredis.
+
+## Observability tests
+
+- Spans are recorded in memory (`tracetest`) and compared: parent and child, the attributes of each, the outcomes of failed tries, the skipped provider as an event. A test sends a prompt and an email address and checks that neither is in any span.
+- The `traceparent` the providers receive is compared with the span ids of the tries.
+- The OTLP export is tested against a local receiver that decodes the protobuf, including the path, the sampler and an endpoint that is down; `serve` is tested for flushing spans at shutdown.
+- Metrics are checked by name, labels and value, for cardinality (twenty made-up model names do not reach the page) and for the Prometheus naming conventions.
+- The dashboard is a file, so a test reads it: every query must use metrics and labels the gateway really has, and every metric must have a panel. `TestTheComposeExampleHangsTogether` checks that the ports, hostnames and demo keys in the compose files agree with the gateway's configuration.
 
 ## Gotchas
 

@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/sungwoonpk/llm-gateway/internal/config"
@@ -54,6 +56,7 @@ func startTelemetry(ctx context.Context, cfg *config.Config, gw *gateway.Gateway
 			return nil, err
 		}
 		tp = tracer.TracerProvider()
+		otel.SetErrorHandler(rateLimitedErrors(log, 30*time.Second))
 		// Only the scheme and host are logged: an endpoint may carry credentials.
 		attrs := []any{"service", t.ServiceName, "sample_ratio", *t.SampleRatio}
 		if u, err := url.Parse(t.OTLPEndpoint); err == nil {
@@ -73,4 +76,22 @@ func startTelemetry(ctx context.Context, cfg *config.Config, gw *gateway.Gateway
 			}
 		}
 	}, nil
+}
+
+// rateLimitedErrors sends the exporter's errors to the gateway's own log, as JSON like the rest, and says so at most once
+// per interval: an unreachable collector would otherwise add a line for every batch of spans.
+func rateLimitedErrors(log *slog.Logger, every time.Duration) otel.ErrorHandlerFunc {
+	var mu sync.Mutex
+	var last time.Time
+	var dropped int
+	return func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !last.IsZero() && time.Since(last) < every {
+			dropped++
+			return
+		}
+		log.Warn("trace export failed", "error", err.Error(), "similar_errors_since_last_line", dropped)
+		last, dropped = time.Now(), 0
+	}
 }

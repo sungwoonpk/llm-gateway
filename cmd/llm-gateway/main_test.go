@@ -665,3 +665,25 @@ func TestTheComposeExampleHangsTogether(t *testing.T) {
 		t.Error("the dashboard refers to a datasource with the uid prometheus")
 	}
 }
+
+func TestAnUnreachableCollectorIsReportedOnceInTheGatewaysOwnLog(t *testing.T) {
+	var out bytes.Buffer
+	log, _ := newLogger(&out, "info")
+	handle := rateLimitedErrors(log, time.Hour)
+	for range 50 {
+		handle(io.ErrUnexpectedEOF)
+	}
+	if n := strings.Count(out.String(), "trace export failed"); n != 1 {
+		t.Fatalf("%d lines for 50 errors:\n%s", n, out.String())
+	}
+	if !strings.HasPrefix(strings.TrimSpace(out.String()), "{") {
+		t.Fatalf("not JSON: %s", out.String())
+	}
+	out.Reset()
+	handle = rateLimitedErrors(log, 0)
+	handle(io.ErrUnexpectedEOF)
+	handle(io.ErrUnexpectedEOF)
+	if n := strings.Count(out.String(), "trace export failed"); n != 2 {
+		t.Fatalf("with no interval every error should be logged, got %d", n)
+	}
+}
