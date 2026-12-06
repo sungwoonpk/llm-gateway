@@ -6,7 +6,7 @@
 client
   |  POST /v1/chat/completions   Authorization: Bearer <team key>
   v
-gateway.ServeHTTP            request id, trace span, access log, metrics (when the request ends)
+gateway.ServeHTTP            request id, trace span, access log, metrics, usage ledger (when the request ends)
   |
   |-- authenticate           sha256(key) -> team and key id          401 invalid_api_key
   |-- read body              capped at max_body_bytes                413 request_too_large
@@ -40,6 +40,7 @@ A refused request never reaches a provider. The tests count the provider's reque
 | `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. |
 | `internal/router` | The policy: which provider answers, retries and backoff, the circuit breaker and the retry budget per provider. See [routing.md](routing.md). |
 | `internal/limiter` | The per-team requests, tokens and dollars: token buckets, budgets, the reservation and its settlement, a memory store and a Redis store behind one interface, and what to do when the store is down. See [limits.md](limits.md). |
+| `internal/usage` | The ledger of what each key used (requests and how they ended, tokens, dollars) per UTC day: recording in memory, a once-a-second flush to a memory store or a Redis store behind one interface. See [usage.md](usage.md). |
 | `internal/metrics` | The Prometheus collectors and what they are labelled with. See [observability.md](observability.md). |
 | `internal/tracing` | OpenTelemetry setup: an OTLP/HTTP exporter, the sampler. The spans themselves are made in `internal/gateway/telemetry.go`, which is also the router's observer. |
 | `internal/provider` | Adapters. `openai.go` speaks the OpenAI protocol (also Ollama), `anthropic.go` the Anthropic Messages API with a translation layer. `upstream.go` and `sse.go` are what they share. `build.go` creates them from the configuration. |
@@ -85,6 +86,6 @@ When a chain was tried, the status is that of the last provider that actually fa
 
 ## Access log
 
-One JSON line per request, written when the request ends: request id, method, path, status, outcome, duration, and where known the team, key id, model alias, the provider that answered, every attempt (`["mock-openai:http_503", "mock-anthropic:ok"]`), whether it fell back, whether it streamed, time to first token, and prompt and completion tokens. A circuit breaker changing state is logged separately, at WARN. It never contains a key, a header or any prompt text. Tests check that.
+One JSON line per request, written when the request ends: request id, method, path, status, outcome, duration, and where known the team, key id, model alias, the provider that answered, every attempt (`["mock-openai:http_503", "mock-anthropic:ok"]`), whether it fell back, whether it streamed, time to first token, and prompt and completion tokens, and `limited_by` (`key` or `team`) on a request that a limit refused. A circuit breaker changing state is logged separately, at WARN. It never contains a key, a header or any prompt text. Tests check that.
 
-`outcome` is one of `ok`, `unauthorized`, `bad_request`, `too_large`, `model_not_found`, `rate_limited`, `budget_exceeded`, `limiter_unavailable`, `upstream_error`, `stream_error`, `client_gone`. A client that leaves is `client_gone`, not an upstream failure.
+`outcome` is one of `ok`, `unauthorized`, `bad_request`, `too_large`, `model_not_found`, `rate_limited`, `budget_exceeded`, `limiter_unavailable`, `upstream_error`, `stream_error`, `client_gone`, and `usage_unavailable` for a usage report that could not be read. A client that leaves is `client_gone`, not an upstream failure.

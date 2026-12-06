@@ -34,7 +34,7 @@ The keys of the demo are `lgw-compose-demo-key` (team search, 6000 requests a mi
 
 ## Metrics
 
-`GET /metrics` on `metrics_listen`, a listener of its own, because the page names teams and models and is not for clients. See [decision 0014](decisions/0014-metrics-and-their-labels.md) for every metric and why the labels are what they are.
+`GET /metrics` on `metrics_listen`, a listener of its own, because the page names teams and models and is not for clients. The same listener serves `GET /usage`, the operator's report of what every key used ([usage.md](usage.md)). See [decision 0014](decisions/0014-metrics-and-their-labels.md) for every metric and why the labels are what they are.
 
 Useful queries:
 
