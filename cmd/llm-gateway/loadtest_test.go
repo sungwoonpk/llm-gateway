@@ -73,7 +73,7 @@ func TestLoadtestFailsWhenTheSuccessRateIsBelowTheBar(t *testing.T) {
 
 func TestLoadtestDrivesARunningGatewayAndPutsTheFaultsBack(t *testing.T) {
 	stack, err := startSelf(context.Background(), selfOptions{
-		OpenAI: mock.Faults{LatencyMs: 7, ChunkDelayMs: 1}, Claude: mock.Faults{LatencyMs: 9}, Config: loadtestConfig,
+		OpenAI: mock.Faults{LatencyMs: 7, ChunkDelayMs: 1}, Claude: mock.Faults{LatencyMs: 9}, Config: func(o, c string) string { return loadtestConfig(o, c, 0) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +104,25 @@ func TestLoadtestDrivesARunningGatewayAndPutsTheFaultsBack(t *testing.T) {
 	}
 	if f.ErrorRate != 0 || f.LatencyMs != 7 || f.ChunkDelayMs != 1 {
 		t.Fatalf("the faults it had before were not put back: %s", b)
+	}
+}
+
+func TestLoadtestSlowAfterShortensWhatAHangingProviderCosts(t *testing.T) {
+	// The provider hangs, and the gateway waits 10 s for it. With slow_after the breaker opens after 300 ms, so only the
+	// requests sent in that first moment wait, and the rest of the outage is answered at once.
+	args := []string{"-self", "-rate", "40", "-duration", "6s", "-kill-at", "1s", "-restore-at", "5s", "-fault", `{"hang":true}`, "-no-timeline", "-slow-after", "300ms"}
+	code, out, errs := runLoadtest(t, args...)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
+	}
+	down := phaseLine(t, out, "provider down")
+	if !strings.Contains(down, "mock-anthropic") || !strings.Contains(down, "100.0%") {
+		t.Fatalf("%s", down)
+	}
+	// Four seconds of outage at 40 a second is 160 requests. Only the first few (sent in the 300 ms before the breaker
+	// opened) wait the 10 s, so the p50 of the phase is a normal answer and not ten seconds.
+	if f := strings.Fields(down); len(f) < 7 || !strings.HasSuffix(f[5], "ms") {
+		t.Fatalf("the median of the outage should be a normal answer, not the timeout:\n%s", down)
 	}
 }
 
