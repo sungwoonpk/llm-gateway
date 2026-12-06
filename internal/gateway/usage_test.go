@@ -253,6 +253,28 @@ func TestAskingForUsageNeedsAKeyAndCostsNothing(t *testing.T) {
 	}
 }
 
+func TestAReportsFieldsComeInTheOrderAPersonReadsThem(t *testing.T) {
+	g := newMetered(t, `null`, `null`, `null`)
+	g.chat(keyA, ask)
+	body := readAll(t, g.do(http.MethodGet, "/v1/usage", keyA, "").Body)
+	assertOrder(t, body, `"object"`, `"team"`, `"key"`, `"from"`, `"to"`, `"totals"`, `"team_totals"`, `"days"`, `"limits"`)
+	rec := httptest.NewRecorder()
+	g.gateway.OperatorUsage().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	assertOrder(t, rec.Body.String(), `"object"`, `"from"`, `"to"`, `"totals"`, `"teams"`, `"days"`)
+}
+
+func assertOrder(t *testing.T, body string, fields ...string) {
+	t.Helper()
+	at := -1
+	for _, f := range fields {
+		i := strings.Index(body, f)
+		if i < 0 || i < at {
+			t.Fatalf("%s should come after the field before it in:\n%s", f, body)
+		}
+		at = i
+	}
+}
+
 func TestAReportCanBeAskedForARangeOfDays(t *testing.T) {
 	g := newMetered(t, `null`, `null`, `null`)
 	g.chat(keyA, ask)
@@ -378,7 +400,7 @@ func TestTheOperatorCanAskForOneTeamAndALongerRange(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	resp, _ := g.operator("?team=nobody")
-	if e := errorOf(t, resp); resp.StatusCode != 404 || e.Error.Code != "team_not_found" {
+	if e := errorOf(t, resp); resp.StatusCode != 404 || e.Error.Code != "team_not_found" || e.Error.Type != "invalid_request_error" {
 		t.Fatalf("%d %+v", resp.StatusCode, e)
 	}
 	// 62 days is the whole retention, which a key may not ask for in one call but the operator may.

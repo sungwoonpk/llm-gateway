@@ -515,7 +515,7 @@ func errorType(code string) string {
 	switch code {
 	case "invalid_api_key":
 		return "authentication_error"
-	case "invalid_request_error", "request_too_large", "model_not_found", "unsupported_by_provider":
+	case "invalid_request_error", "request_too_large", "model_not_found", "team_not_found", "unsupported_by_provider":
 		return "invalid_request_error"
 	case "rate_limit_exceeded":
 		return "rate_limit_error"

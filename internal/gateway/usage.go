@@ -141,13 +141,24 @@ func (g *Gateway) keyUsage(w http.ResponseWriter, r *http.Request) {
 	if days == nil {
 		days = []day{}
 	}
+	// A struct, not a map, so that the fields come out in the order a person reads them.
+	type limits struct {
+		Key  *config.Limits `json:"key"`
+		Team *config.Limits `json:"team"`
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"object": "usage", "team": id.team, "key": id.keyID,
-		"from": from.Format(usage.DayFormat), "to": to.Format(usage.DayFormat),
-		"totals": keyTotal, "team_totals": teamTotal, "days": days,
-		"limits": map[string]any{"key": g.limitsFor(id.team, id.keyID), "team": g.limitsFor(id.team, "")},
-	})
+	writeJSON(w, http.StatusOK, struct {
+		Object     string       `json:"object"`
+		Team       string       `json:"team"`
+		Key        string       `json:"key"`
+		From       string       `json:"from"`
+		To         string       `json:"to"`
+		Totals     usage.Counts `json:"totals"`
+		TeamTotals usage.Counts `json:"team_totals"`
+		Days       []day        `json:"days"`
+		Limits     limits       `json:"limits"`
+	}{"usage", id.team, id.keyID, from.Format(usage.DayFormat), to.Format(usage.DayFormat), keyTotal, teamTotal, days,
+		limits{g.limitsFor(id.team, id.keyID), g.limitsFor(id.team, "")}})
 }
 
 // OperatorUsage is the report for the people who run the gateway: every team and every key, by day. It has no
@@ -232,10 +243,13 @@ func (g *Gateway) OperatorUsage() http.Handler {
 			out = append(out, tt)
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"object": "usage_report",
-			"from":   from.Format(usage.DayFormat), "to": to.Format(usage.DayFormat),
-			"totals": total, "teams": out, "days": days,
-		})
+		writeJSON(w, http.StatusOK, struct {
+			Object string       `json:"object"`
+			From   string       `json:"from"`
+			To     string       `json:"to"`
+			Totals usage.Counts `json:"totals"`
+			Teams  []teamTotals `json:"teams"`
+			Days   []dayRow     `json:"days"`
+		}{"usage_report", from.Format(usage.DayFormat), to.Format(usage.DayFormat), total, out, days})
 	})
 }
