@@ -154,14 +154,15 @@ type Price struct {
 
 // Team is a group of API keys that share an allow-list of models. An empty list allows every model.
 type Team struct {
-	Name   string      `json:"name"`
-	Models []string    `json:"models"`
-	Keys   []Key       `json:"keys"`
-	Limits *TeamLimits `json:"limits"`
+	Name   string   `json:"name"`
+	Models []string `json:"models"`
+	Keys   []Key    `json:"keys"`
+	Limits *Limits  `json:"limits"`
 }
 
-// TeamLimits is what a team may use. Every field is optional and zero means no limit of that kind.
-type TeamLimits struct {
+// Limits is what a team, or one key of a team, may use. Every field is optional and zero means no limit of that
+// kind. A key's limits come on top of its team's: a request has to fit in both.
+type Limits struct {
 	RequestsPerMinute int64 `json:"requests_per_minute"`
 	TokensPerMinute   int64 `json:"tokens_per_minute"`
 	// BudgetUSD is how many dollars the team may spend in one period, counted from the prices of the targets.
@@ -175,6 +176,9 @@ type TeamLimits struct {
 type Key struct {
 	ID     string `json:"id"`
 	SHA256 string `json:"sha256"`
+	// Limits are this key's own, counted separately from the team's total. They bound one key (a service, a person)
+	// inside a team whose total is shared by all its keys.
+	Limits *Limits `json:"limits"`
 }
 
 const (
@@ -294,8 +298,10 @@ func (c *Config) applyDefaults() {
 		}
 	}
 	for i := range c.Teams {
-		if tl := c.Teams[i].Limits; tl != nil && tl.BudgetUSD > 0 && tl.BudgetPeriod == "" {
-			tl.BudgetPeriod = "day"
+		t := &c.Teams[i]
+		t.Limits.defaultPeriod()
+		for j := range t.Keys {
+			t.Keys[j].Limits.defaultPeriod()
 		}
 	}
 	for i := range c.Providers {
@@ -310,6 +316,12 @@ func (c *Config) applyDefaults() {
 			p.StreamIdleTimeout.Duration = defaultStreamIdle
 		}
 		p.BaseURL = strings.TrimRight(p.BaseURL, "/")
+	}
+}
+
+func (l *Limits) defaultPeriod() {
+	if l != nil && l.BudgetUSD > 0 && l.BudgetPeriod == "" {
+		l.BudgetPeriod = "day"
 	}
 }
 
@@ -461,15 +473,23 @@ func (c *Config) Validate() error {
 				bad("%s: model %q is not defined", where, a)
 			}
 		}
-		c.validateLimits(where, t, bad)
+		c.validateLimits(where, t.Models, t.Limits, bad)
 		if len(t.Keys) == 0 {
 			bad("%s: at least one key is required", where)
 		}
+		ids := map[string]bool{}
 		for j, k := range t.Keys {
 			kw := fmt.Sprintf("%s keys[%d]", where, j)
-			if k.ID == "" {
+			switch {
+			case k.ID == "":
 				bad("%s: id is required", kw)
+			case ids[k.ID]:
+				bad("%s: key id %q is used twice in this team, and limits and usage are kept by id", kw, k.ID)
+			default:
+				ids[k.ID] = true
+				kw = fmt.Sprintf("%s key %q", where, k.ID)
 			}
+			c.validateLimits(kw, t.Models, k.Limits, bad)
 			if b, err := hex.DecodeString(k.SHA256); err != nil || len(k.SHA256) != sha256HexLength || len(b) != 32 || k.SHA256 != strings.ToLower(k.SHA256) {
 				bad("%s: sha256 must be 64 lower-case hex characters", kw)
 				continue
@@ -486,10 +506,10 @@ func (c *Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-// validateLimits checks a team's limits, and that a dollar budget can be counted: every target the team can reach
-// must have a price, because a request is charged by the target that answered it.
-func (c *Config) validateLimits(where string, t Team, bad func(string, ...any)) {
-	l := t.Limits
+// validateLimits checks the limits of a team or of one of its keys, and that a dollar budget can be counted: every
+// target that can be reached with the allow-list models (empty means every model) must have a price, because a
+// request is charged by the target that answered it.
+func (c *Config) validateLimits(where string, models []string, l *Limits, bad func(string, ...any)) {
 	if l == nil {
 		return
 	}
@@ -506,7 +526,7 @@ func (c *Config) validateLimits(where string, t Team, bad func(string, ...any)) 
 		return
 	}
 	allowed := map[string]bool{}
-	for _, a := range t.Models {
+	for _, a := range models {
 		allowed[a] = true
 	}
 	for _, m := range c.Models {
