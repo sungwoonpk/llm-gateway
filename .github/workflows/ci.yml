@@ -18,6 +18,19 @@ jobs:
     name: Format, vet, staticcheck and tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The limiter's store tests run against a real Redis as well as the in-process one, so that the Lua scripts are
+    # checked by the real thing.
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      LLM_GATEWAY_TEST_REDIS: localhost:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -51,6 +64,11 @@ jobs:
       # The race detector matters here: a gateway is many goroutines sharing a handler, streams and a logger.
       - name: Tests with the race detector, and coverage
         run: go test -race -count=1 -timeout 10m ./... -coverprofile=cover.out -coverpkg=./...
+      - name: The store tests really ran against Redis
+        run: |
+          go test -count=1 -v -run 'TestBudget$|TestTokensPerMinute$' ./internal/limiter | tee redis-tests.txt
+          grep -q -- '--- PASS: TestBudget/redis' redis-tests.txt
+          grep -q -- '--- PASS: TestTokensPerMinute/redis' redis-tests.txt
       - name: Coverage gate
         run: |
           total=$(go tool cover -func=cover.out | awk '/^total:/ {gsub("%","",$3); print $3}')
@@ -116,6 +134,10 @@ jobs:
           grep -F "request: 200 from mock-openai via mock-openai:ok" demo.txt
           grep -F "circuit breaker of mock-openai: closed" demo.txt
           grep -F "503 all_providers_unavailable" demo.txt
+          grep -F "request 3: 200, 0 left this minute" demo.txt
+          grep -F "request 4: 429 rate_limit_exceeded, retry after 20 s" demo.txt
+          grep -F "the provider saw 3 of them: a refused request never reaches it" demo.txt
+          grep -F "429 budget_exceeded (X-Should-Retry: false" demo.txt
 
   separate-processes:
     name: The gateway and the mock work as separate processes
@@ -188,3 +210,31 @@ jobs:
       - name: Gateway log on failure
         if: failure()
         run: cat gateway.log
+
+  two-instances:
+    name: Two gateways share one limit through a real Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - run: go build -o llm-gateway ./cmd/llm-gateway
+      - name: Share a limit, lose Redis, get it back
+        env:
+          REDIS_ADDR: 127.0.0.1:6379
+        run: |
+          redis=$(docker ps --filter ancestor=redis:7 --format '{{.ID}}' | head -1)
+          [ -n "$redis" ]
+          REDIS_STOP="docker stop $redis" REDIS_START="docker start $redis" sh scripts/two-instances.sh

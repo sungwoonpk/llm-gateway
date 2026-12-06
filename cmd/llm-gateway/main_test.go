@@ -265,6 +265,12 @@ func TestDemoTellsTheTruth(t *testing.T) {
 		"circuit breaker of mock-openai: closed",
 		"request 1: 502 upstream_error",
 		"request 3: 503 all_providers_unavailable, retry after 1 s (mock-openai:circuit_open > mock-anthropic:circuit_open)",
+		// Limits: three requests fit in the minute, the fourth and fifth are refused before they reach a provider, and
+		// a budget refuses a request once the worst case of one more no longer fits.
+		"request 3: 200, 0 left this minute",
+		"request 4: 429 rate_limit_exceeded, retry after 20 s",
+		"the provider saw 3 of them: a refused request never reaches it",
+		"429 budget_exceeded (X-Should-Retry: false, the budget starts again tomorrow)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the demo output lacks %q:\n%s", want, text)
@@ -414,5 +420,67 @@ func TestRedisPasswordComesFromTheEnvironment(t *testing.T) {
 	var errOut bytes.Buffer
 	if code := run(context.Background(), []string{"serve", "-config", path}, upKey, io.Discard, &errOut); code != 1 || !strings.Contains(errOut.String(), "REDIS_PASSWORD is not set") {
 		t.Fatalf("%d %q", code, errOut.String())
+	}
+}
+
+func withRedisBudget(addr string) func(map[string]any) {
+	return func(cfg map[string]any) {
+		cfg["limiter"] = map[string]any{"redis": map[string]any{"addr": addr, "timeout": "200ms"}}
+		target := cfg["models"].([]any)[0].(map[string]any)["targets"].([]any)[0].(map[string]any)
+		target["price"] = map[string]any{"input_per_million_usd": 100, "output_per_million_usd": 200}
+		cfg["teams"].([]any)[0].(map[string]any)["limits"] = map[string]any{"budget_usd": 0.02}
+	}
+}
+
+func chatWithMaxTokens(t *testing.T, addr string) int {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/chat/completions", strings.NewReader(`{"model":"smart","max_tokens":40,"messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Authorization", "Bearer lgw-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestTwoInstancesShareOneBudget(t *testing.T) {
+	up := httptest.NewServer(mock.New(mock.Options{Name: "up", APIKey: "provider-key"}))
+	defer up.Close()
+
+	// How many requests fit in the budget when one instance serves them all...
+	mrOne := miniredis.RunT(t)
+	one, _, stopOne := startServe(t, writeConfigWith(t, up.URL, withRedisBudget(mrOne.Addr())), upKey)
+	defer stopOne()
+	alone := 0
+	for range 60 {
+		if chatWithMaxTokens(t, one) == 200 {
+			alone++
+		}
+	}
+	if alone < 3 || alone > 55 {
+		t.Fatalf("the budget should run out part of the way through the test, %d of 60 were served", alone)
+	}
+
+	// ...must be how many fit when two instances take turns, because they spend from the same Redis.
+	mrTwo := miniredis.RunT(t)
+	path := writeConfigWith(t, up.URL, withRedisBudget(mrTwo.Addr()))
+	a, _, stopA := startServe(t, path, upKey)
+	defer stopA()
+	b, _, stopB := startServe(t, path, upKey)
+	defer stopB()
+	together := 0
+	for i := range 60 {
+		addr := a
+		if i%2 == 1 {
+			addr = b
+		}
+		if chatWithMaxTokens(t, addr) == 200 {
+			together++
+		}
+	}
+	if together != alone {
+		t.Fatalf("one instance served %d requests and two sharing a Redis served %d, want the same", alone, together)
 	}
 }

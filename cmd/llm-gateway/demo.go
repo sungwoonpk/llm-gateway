@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	demoKey     = "lgw-demo-key-not-a-secret"
-	demoOpenFor = time.Second
+	demoKey       = "lgw-demo-key-not-a-secret"
+	demoTrialKey  = "lgw-demo-trial-key"
+	demoCappedKey = "lgw-demo-capped-key"
+	demoOpenFor   = time.Second
 )
 
 // demoCmd starts two mock providers and a gateway inside this process, on free local ports, and walks through what the
@@ -61,13 +63,16 @@ func demoCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		],
 		"models": [
 			{"alias": "smart", "targets": [{"provider": "mock-openai", "model": "mock-large"}, {"provider": "mock-anthropic", "model": "mock-claude"}]},
-			{"alias": "cheap", "targets": [{"provider": "mock-openai", "model": "mock-small"}]}
+			{"alias": "cheap", "targets": [{"provider": "mock-openai", "model": "mock-small", "price": {"input_per_million_usd": 0.15, "output_per_million_usd": 0.6}}]}
 		],
 		"teams": [
 			{"name": "search", "keys": [{"id": "demo", "sha256": %q}]},
-			{"name": "interns", "models": ["cheap"], "keys": [{"id": "demo-intern", "sha256": %q}]}
+			{"name": "interns", "models": ["cheap"], "keys": [{"id": "demo-intern", "sha256": %q}]},
+			{"name": "trial", "models": ["cheap"], "limits": {"requests_per_minute": 3}, "keys": [{"id": "demo-trial", "sha256": %q}]},
+			{"name": "capped", "models": ["cheap"], "limits": {"budget_usd": 0.00005}, "keys": [{"id": "demo-capped", "sha256": %q}]}
 		]
-	}`, demoOpenFor.String(), lnOpenAI.Addr(), lnClaude.Addr(), gateway.HashKey(demoKey), gateway.HashKey("lgw-demo-intern-key"))))
+	}`, demoOpenFor.String(), lnOpenAI.Addr(), lnClaude.Addr(), gateway.HashKey(demoKey), gateway.HashKey("lgw-demo-intern-key"),
+		gateway.HashKey(demoTrialKey), gateway.HashKey(demoCappedKey))))
 	if err != nil {
 		fmt.Fprintln(stderr, "demo:", err)
 		return 1
@@ -173,6 +178,7 @@ type demo struct {
 	gw             *gateway.Gateway
 	openai, claude *mock.Mock
 	sent           int // requests sent so far, which is how the access log lines are matched to them
+	openaiBefore9  int64
 }
 
 type outcome struct {
@@ -400,5 +406,87 @@ func (d *demo) run() bool {
 		}
 		say("   request %d: %s", i, o)
 	}
+
+	// 9. A rate limit.
+	d.openai.SetFaults(mock.Faults{})
+	d.claude.SetFaults(mock.Faults{})
+	time.Sleep(demoOpenFor + 100*time.Millisecond) // the breakers let a probe through again
+	for _, model := range []string{"cheap", "smart"} {
+		if _, err := d.ask(model, demoKey, "are you back?"); err != nil {
+			return fail(err)
+		}
+	}
+	d.openaiBefore9 = d.openai.Stats().Requests
+	say("\n9. team \"trial\" may send 3 requests a minute, and sends 5 at once:")
+	for i := 1; i <= 5; i++ {
+		r, err := d.askLimited(demoTrialKey, "")
+		if err != nil {
+			return fail(err)
+		}
+		say("   request %d: %s", i, r)
+	}
+	say("   the provider saw %d of them: a refused request never reaches it", d.openai.Stats().Requests-d.openaiBefore9)
+
+	// 10. A budget.
+	say("\n10. team \"capped\" has $0.00005 a day. Each request reserves its worst case up front and is charged what it used,")
+	say("    at the price of the provider that answered ($0.15 and $0.60 per million tokens here):")
+	for i := 1; i <= 8; i++ {
+		r, err := d.askLimited(demoCappedKey, `"max_tokens": 40,`)
+		if err != nil {
+			return fail(err)
+		}
+		say("    request %d: %s", i, r)
+		if r.status != http.StatusOK {
+			say("    refused although the budget is not spent yet: the worst case of one more request no longer fits")
+			break
+		}
+	}
 	return true
+}
+
+type limitedOutcome struct {
+	status    int
+	code      string
+	remaining string // requests left in the minute, or dollars left in the period
+	retry     string
+	noRetry   bool
+}
+
+func (o limitedOutcome) String() string {
+	switch {
+	case o.status == http.StatusOK && o.remaining != "":
+		return fmt.Sprintf("200, %s", o.remaining)
+	case o.status == http.StatusOK:
+		return "200"
+	case o.noRetry:
+		return fmt.Sprintf("%d %s (X-Should-Retry: false, the budget starts again tomorrow)", o.status, o.code)
+	case o.retry != "":
+		return fmt.Sprintf("%d %s, retry after %s s", o.status, o.code, o.retry)
+	}
+	return fmt.Sprintf("%d %s", o.status, o.code)
+}
+
+// askLimited sends one request for the "cheap" model and reads what the limit headers say.
+func (d *demo) askLimited(key, extra string) (limitedOutcome, error) {
+	body := `{"model":"cheap",` + extra + `"messages":[{"role":"user","content":"Say something short."}]}`
+	resp, err := d.call(http.MethodPost, "/v1/chat/completions", key, body)
+	if err != nil {
+		return limitedOutcome{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var e struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&e)
+	d.sent++
+	o := limitedOutcome{status: resp.StatusCode, code: e.Error.Code, retry: resp.Header.Get("Retry-After"), noRetry: resp.Header.Get("X-Should-Retry") == "false"}
+	if n := resp.Header.Get("X-RateLimit-Remaining-Requests"); n != "" {
+		o.remaining = n + " left this minute"
+	}
+	if usd := resp.Header.Get("X-Budget-Remaining-Usd"); usd != "" {
+		o.remaining = "$" + usd + " left after this request's reservation"
+	}
+	return o, nil
 }
