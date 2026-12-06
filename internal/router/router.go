@@ -8,7 +8,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
@@ -20,8 +19,11 @@ type Target struct {
 	Name     string
 	Model    string
 	// SlowAfter, when above zero, is how long a call may wait for its answer before the circuit breaker counts it as a
-	// failure. The call is not cancelled. See Router.attemptWithSlowCheck.
+	// failure. The call is not cancelled. See Router.call.
 	SlowAfter time.Duration
+	// Hedge, with SlowAfter, starts a call to the next target in the chain as soon as this one turns slow, without
+	// cancelling it. Whichever answers first is used and the other is cancelled.
+	Hedge bool
 }
 
 // Policy is how hard the router tries.
@@ -240,16 +242,17 @@ func (r *Router) Status() map[string]ProviderStatus {
 
 // Chat serves a non-streamed request from the first target that can.
 func (r *Router) Chat(ctx context.Context, req *chat.Request, targets []Target) (*chat.Response, Result, error) {
-	var resp *chat.Response
-	res, err := r.run(ctx, targets, (*Breaker).Success, func(ctx context.Context, t Target) error {
-		var err error
-		resp, err = t.Provider.Chat(ctx, req, t.Model)
-		return err
+	payload, res, err := r.run(ctx, targets, (*Breaker).Success, func(ctx context.Context, t Target) (any, error) {
+		resp, err := t.Provider.Chat(ctx, req, t.Model)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
 	})
 	if err != nil {
 		return nil, res, err
 	}
-	return resp, res, nil
+	return payload.(*chat.Response), res, nil
 }
 
 // Stream serves a streamed request. A target counts as answering only once its first chunk has arrived, because until
@@ -257,11 +260,10 @@ func (r *Router) Chat(ctx context.Context, req *chat.Request, targets []Target) 
 // the first chunk the provider is committed to: switching then would splice two different answers together, so a
 // failure later in the stream is passed on, and recorded against the provider's circuit breaker.
 func (r *Router) Stream(ctx context.Context, req *chat.Request, targets []Target) (chat.Stream, Result, error) {
-	var out chat.Stream
-	res, err := r.run(ctx, targets, (*Breaker).Started, func(actx context.Context, t Target) error {
+	payload, res, err := r.run(ctx, targets, (*Breaker).Started, func(actx context.Context, t Target) (any, error) {
 		st, err := t.Provider.Stream(actx, req, t.Model)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		first, err := st.Recv()
 		if errors.Is(err, io.EOF) {
@@ -269,18 +271,17 @@ func (r *Router) Stream(ctx context.Context, req *chat.Request, targets []Target
 		}
 		if err != nil {
 			_ = st.Close()
-			return err
+			return nil, err
 		}
 		// Once the answer is under way, how it ends tells the breaker whether the provider is any good: a clean end is a
 		// success, a break is a failure, and a client that leaves is neither.
 		b := r.state[t.Name].breaker
-		out = &primedStream{inner: st, first: first, havefirst: true, ctx: ctx, onBreak: b.Failure, onDone: b.Success}
-		return nil
+		return &primedStream{inner: st, first: first, havefirst: true, ctx: ctx, onBreak: b.Failure, onDone: b.Success}, nil
 	})
 	if err != nil {
 		return nil, res, err
 	}
-	return out, res, nil
+	return payload.(chat.Stream), res, nil
 }
 
 // primedStream replays a chunk that was read ahead, then continues with the stream it came from.
@@ -394,20 +395,24 @@ func (r *Router) backoff(retry int) time.Duration {
 
 // run is the policy, shared by Chat and Stream. attempt makes one call to a target, and onSuccess is what the
 // breaker is told when it works: for a plain call that is a success, for a stream only that it has started.
-func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Breaker), attempt func(context.Context, Target) error) (Result, error) {
+func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Breaker), attempt func(context.Context, Target) (any, error)) (any, Result, error) {
 	var res Result
 	ex := &ExhaustedError{}
 	total := 0
+	hedged := map[int]bool{} // targets that were already called as the hedge of the one before them, and failed
 
 	for i, t := range targets {
+		if hedged[i] {
+			continue
+		}
 		st, ok := r.state[t.Name]
 		if !ok {
-			return res, fmt.Errorf("router: no state for provider %q", t.Name)
+			return nil, res, fmt.Errorf("router: no state for provider %q", t.Name)
 		}
 		deposited := false
 		for try := 0; try < r.policy.MaxAttemptsPerTarget; try++ {
 			if total >= r.policy.MaxTotalAttempts {
-				return r.exhausted(res, ex, targets), ex
+				return nil, r.exhausted(res, ex, targets), ex
 			}
 			if !st.breaker.Allow() {
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "circuit_open"})
@@ -421,21 +426,34 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			}
 			total++
 
-			actx, end := r.attemptStart(ctx, t)
-			slow, err := r.attemptWithSlowCheck(actx, t, st.breaker, attempt)
+			pctx, pcancel := context.WithCancel(ctx)
+			actx, end := r.attemptStart(pctx, t)
+			rr := r.call(ctx, actx, pcancel, targets, i, &total, onSuccess, attempt)
+			if h := rr.hedge; h != nil && h.won {
+				// The next provider answered while this one was still waiting: this one is cancelled.
+				end("hedge_lost")
+				ht := targets[h.idx]
+				res.Attempts = append(res.Attempts, Attempt{t.Name, "hedge_lost"}, Attempt{ht.Name, "ok"})
+				res.Provider, res.Model, res.Fallback = ht.Name, ht.Model, true
+				return h.payload, res, nil
+			}
+			slow, err := rr.slow, rr.err
 			if err == nil {
 				onSuccess(st.breaker)
 				end("ok")
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "ok"})
+				if h := rr.hedge; h != nil {
+					res.Attempts = append(res.Attempts, Attempt{targets[h.idx].Name, h.outcome()})
+				}
 				res.Provider, res.Model, res.Fallback = t.Name, t.Model, i > 0
-				return res, nil
+				return rr.payload, res, nil
 			}
 			if ctx.Err() != nil {
 				// The client left, or its own deadline passed. That is nothing the provider did.
 				st.breaker.Ignore()
 				end("client_gone")
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "client_gone"})
-				return res, err
+				return nil, res, err
 			}
 
 			v := r.judge(err, i < len(targets)-1)
@@ -452,6 +470,15 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			}
 			end(v.outcome)
 			res.Attempts = append(res.Attempts, Attempt{t.Name, v.outcome})
+			if h := rr.hedge; h != nil {
+				// The next provider was called as a hedge and failed too; it has been judged already, and the loop
+				// must not call it a second time.
+				res.Attempts = append(res.Attempts, Attempt{targets[h.idx].Name, h.outcome()})
+				hedged[h.idx] = true
+				if ex.Last == nil {
+					ex.Last = h.err
+				}
+			}
 
 			var un *chat.UnsupportedError
 			if errors.As(err, &un) {
@@ -463,7 +490,7 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			}
 
 			if v.act == actFatal {
-				return res, err
+				return nil, res, err
 			}
 			if v.act == actNext || try+1 >= r.policy.MaxAttemptsPerTarget {
 				break
@@ -486,47 +513,187 @@ func (r *Router) run(ctx context.Context, targets []Target, onSuccess func(*Brea
 			}
 			if err := r.sleep(ctx, wait); err != nil {
 				res.Attempts = append(res.Attempts, Attempt{t.Name, "client_gone"})
-				return res, err
+				return nil, res, err
 			}
 		}
 	}
-	return r.exhausted(res, ex, targets), ex
+	return nil, r.exhausted(res, ex, targets), ex
 }
 
-// attemptWithSlowCheck makes the call, and if the target has a slow_after and the call is still waiting for its answer
-// when that time has passed, counts it once as a failure against the provider's circuit breaker, without cancelling it.
-// That is what lets a provider that hangs be given up on after slow_after instead of after the whole timeout: the
-// breaker opens when enough calls have been waiting that long, and later requests skip the provider at once. The
-// requests already waiting still wait for their own timeout. It reports whether the call was counted, so that the
-// caller does not count its end a second time.
-func (r *Router) attemptWithSlowCheck(ctx context.Context, t Target, b *Breaker, attempt func(context.Context, Target) error) (slow bool, err error) {
-	if t.SlowAfter <= 0 {
-		return false, attempt(ctx, t)
+// callDone is how one call to a provider ended.
+type callDone struct {
+	payload any
+	err     error
+}
+
+// hedgeRun is the call to the next target that was started because the one before it turned slow.
+type hedgeRun struct {
+	idx     int
+	cancel  context.CancelFunc
+	won     bool
+	payload any
+	// err and verdict are set when the hedge failed. The breaker has been told already.
+	err     error
+	verdict verdict
+}
+
+func (h *hedgeRun) outcome() string {
+	if h.err != nil {
+		return h.verdict.outcome
 	}
-	var mu sync.Mutex
-	finished, fired := false, false
-	stop := r.after(t.SlowAfter, func() {
-		mu.Lock()
-		if finished {
-			mu.Unlock()
-			return
+	return "hedge_lost"
+}
+
+// raceResult is what call returns: how the call to targets[i] ended (callDone), whether it was counted as slow, and the
+// hedge, if one was started.
+type raceResult struct {
+	callDone
+	slow  bool
+	hedge *hedgeRun
+}
+
+// call makes the call to targets[i]. Without a slow_after that is all it does. With one, a call that is still waiting
+// for its answer when that time has passed is counted once as a failure against the provider's circuit breaker, without
+// being cancelled. That is what lets a provider that hangs be given up on after slow_after instead of after the whole
+// timeout: the breaker opens when enough calls have been waiting that long, and later requests skip the provider at
+// once. If the target also has Hedge, the next target in the chain is called at the same moment, and whichever
+// answers first is used. The loser is cancelled, and a stream that the loser had already opened is closed.
+//
+// A hedge is extra load on a provider, so it is paid for from the slow provider's retry budget, it only goes to a
+// different provider whose breaker lets it through, and it counts against the request's limit of attempts. The
+// breaker of a hedge that loses is not touched: being cancelled says nothing about the provider.
+//
+// The result's slow field tells the caller that the call was counted already, so that it does not count its end a
+// second time. When the hedge answered (hedge.won), the call to targets[i] was cancelled and is not judged at all.
+func (r *Router) call(ctx, actx context.Context, cancel context.CancelFunc, targets []Target, i int, total *int,
+	onSuccess func(*Breaker), attempt func(context.Context, Target) (any, error)) raceResult {
+	t := targets[i]
+	if t.SlowAfter <= 0 {
+		p, err := attempt(actx, t)
+		return raceResult{callDone: callDone{p, err}}
+	}
+	st := r.state[t.Name]
+
+	pch := make(chan callDone, 1)
+	go func() { p, err := attempt(actx, t); pch <- callDone{p, err} }()
+	slowCh := make(chan struct{}, 1)
+	stop := r.after(t.SlowAfter, func() { slowCh <- struct{}{} })
+	select {
+	case d := <-pch:
+		stop()
+		return raceResult{callDone: d}
+	case <-ctx.Done():
+		stop()
+		cancel()
+		return raceResult{callDone: <-pch}
+	case <-slowCh:
+	}
+
+	// It is slow.
+	st.breaker.Failure()
+	if r.obs != nil {
+		r.obs.Slow(ctx, t.Name)
+	}
+	rr := raceResult{slow: true}
+	j := i + 1
+	if !t.Hedge || j >= len(targets) || targets[j].Name == t.Name || *total >= r.policy.MaxTotalAttempts {
+		rr.callDone = <-pch
+		return rr
+	}
+	nt := targets[j]
+	nst, ok := r.state[nt.Name]
+	if !ok || !nst.breaker.Allow() {
+		rr.callDone = <-pch
+		return rr
+	}
+	if !st.budget.TryRetry() {
+		nst.breaker.Ignore() // Allow may have taken the test slot of a half-open breaker
+		rr.callDone = <-pch
+		return rr
+	}
+	*total++
+
+	// The context of a hedge that answers must stay alive, because a stream goes on reading with it. It ends with the
+	// request's own context, which releases it, so only the loser is cancelled.
+	hctx, hcancel := context.WithCancel(ctx)
+	bctx, bend := r.attemptStart(hctx, nt)
+	hch := make(chan callDone, 1)
+	go func() { p, err := attempt(bctx, nt); hch <- callDone{p, err} }()
+	h := &hedgeRun{idx: j, cancel: hcancel}
+	rr.hedge = h
+
+	var pd, hd *callDone
+	for pd == nil || hd == nil {
+		select {
+		case d := <-pch:
+			pd = &d
+			if d.err == nil { // the slow call answered after all, before the hedge
+				rr.callDone = d
+				if hd == nil {
+					hcancel()
+					go finishHedgeLoser(hch, bend, nst.breaker)
+				}
+				return rr
+			}
+		case d := <-hch:
+			hd = &d
+			if d.err == nil { // the hedge answered
+				if pd == nil {
+					cancel()
+					go closeWhenDone(pch)
+				}
+				bend("ok")
+				onSuccess(nst.breaker)
+				h.won, h.payload = true, d.payload
+				return rr
+			}
+			h.err = d.err
+			h.verdict = r.judge(d.err, j < len(targets)-1)
+			switch h.verdict.health {
+			case healthOK:
+				nst.breaker.Success()
+			case healthFail:
+				nst.breaker.Failure()
+			default:
+				nst.breaker.Ignore()
+			}
+			bend(h.verdict.outcome)
+		case <-ctx.Done():
+			cancel()
+			hcancel()
+			if pd == nil {
+				d := <-pch
+				pd = &d
+			}
+			if hd == nil {
+				<-hch
+				bend("client_gone")
+				nst.breaker.Ignore()
+				hd = &callDone{}
+			}
+			rr.callDone = *pd
+			return rr
 		}
-		fired = true
-		// Still under the lock, so that the end of the call cannot be judged between the decision to count it and the
-		// count: a half-open breaker that has just been closed by a late success must not be reopened by this.
-		b.Failure()
-		mu.Unlock()
-		if r.obs != nil {
-			r.obs.Slow(ctx, t.Name)
-		}
-	})
-	err = attempt(ctx, t)
-	stop()
-	mu.Lock()
-	finished = true
-	slow = fired
-	mu.Unlock()
-	return slow, err
+	}
+	rr.callDone = *pd
+	return rr
+}
+
+// closeWhenDone waits for a call that was cancelled because the other one answered first, and closes what it opened if
+// it had managed to open something after all.
+func closeWhenDone(ch <-chan callDone) {
+	d := <-ch
+	if c, ok := d.payload.(io.Closer); ok && d.err == nil {
+		_ = c.Close()
+	}
+}
+
+// finishHedgeLoser is closeWhenDone for the hedge, which also has to end its attempt and release the test slot of its
+// breaker, if it took one.
+func finishHedgeLoser(ch <-chan callDone, end func(string), b *Breaker) {
+	closeWhenDone(ch)
+	end("hedge_lost")
+	b.Ignore()
 }
 
 // attemptStart tells the observer, if there is one, that a provider is about to be called.
