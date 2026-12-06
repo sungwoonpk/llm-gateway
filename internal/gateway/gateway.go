@@ -20,6 +20,7 @@ import (
 
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
 	"github.com/sungwoonpk/llm-gateway/internal/config"
+	"github.com/sungwoonpk/llm-gateway/internal/limiter"
 	"github.com/sungwoonpk/llm-gateway/internal/router"
 )
 
@@ -47,6 +48,10 @@ type Gateway struct {
 	teams  map[string]team
 	log    *slog.Logger
 	mux    *http.ServeMux
+
+	limiter *limiter.Limiter
+	limits  map[string]limiter.Limits // by team name
+	prices  map[priceKey]config.Price
 }
 
 // New wires the configuration to the providers. providers is keyed by provider name. The options are for the router,
@@ -58,6 +63,10 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 		keys:   map[[sha256.Size]byte]identity{},
 		teams:  map[string]team{},
 		log:    log,
+		limits: map[string]limiter.Limits{},
+		prices: map[priceKey]config.Price{},
+		// Replaced by SetLimiter when the counters are shared through Redis.
+		limiter: limiter.New(limiter.Options{Log: log}),
 	}
 	for _, m := range cfg.Models {
 		rt := route{alias: m.Alias}
@@ -67,6 +76,9 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 				return nil, fmt.Errorf("model %q uses provider %q, which was not built", m.Alias, t.Provider)
 			}
 			rt.targets = append(rt.targets, router.Target{Provider: p, Name: t.Provider, Model: t.Model})
+			if t.Price != nil {
+				g.prices[priceKey{t.Provider, t.Model}] = *t.Price
+			}
 		}
 		g.routes[m.Alias] = rt
 	}
@@ -84,6 +96,7 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 			allowed[a] = true
 		}
 		g.teams[t.Name] = team{allowed: allowed}
+		g.limits[t.Name] = limitsOf(t)
 		for _, k := range t.Keys {
 			raw, err := hex.DecodeString(k.SHA256)
 			if err != nil || len(raw) != sha256.Size {
@@ -133,6 +146,10 @@ type info struct {
 	keyID    string
 	model    string
 	provider string
+	// upstreamModel is the name the answering provider knows the model by, which is what its price is listed under.
+	upstreamModel string
+	// outBytes is how much answer reached the client, for charging a request whose usage never arrived.
+	outBytes int64
 	attempts []string
 	fallback bool
 	stream   bool
@@ -270,6 +287,12 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tk, est, ok := g.admit(w, r, in, id.team, req, rt)
+	if !ok {
+		return
+	}
+	defer g.settle(tk, in, est) // runs when the answer is done, whichever way it ended
+
 	if req.Stream {
 		g.relayStream(w, r, in, req, rt)
 		return
@@ -280,7 +303,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		g.upstreamFailed(w, r, in, err)
 		return
 	}
-	in.usage = resp.Usage
+	in.usage, in.outBytes = resp.Usage, int64(len(resp.Body))
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp.Body)
 }
@@ -290,7 +313,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) noteRouting(w http.ResponseWriter, in *info, res router.Result) {
 	in.attempts, in.fallback = res.AttemptLog(), res.Fallback
 	if res.Provider != "" {
-		in.provider = res.Provider
+		in.provider, in.upstreamModel = res.Provider, res.Model
 		w.Header().Set("X-Gateway-Provider", res.Provider)
 	}
 	if n := res.Calls(); n > 0 {
@@ -336,6 +359,7 @@ func (g *Gateway) relayStream(w http.ResponseWriter, r *http.Request, in *info, 
 				in.outcome = "client_gone"
 				return
 			}
+			in.outBytes += int64(len(chunk.Data))
 		}
 		chunk, err = st.Recv()
 		if errors.Is(err, io.EOF) {
@@ -454,6 +478,10 @@ func errorType(code string) string {
 		return "authentication_error"
 	case "invalid_request_error", "request_too_large", "model_not_found", "unsupported_by_provider":
 		return "invalid_request_error"
+	case "rate_limit_exceeded":
+		return "rate_limit_error"
+	case "budget_exceeded":
+		return "insufficient_quota"
 	}
 	return "api_error"
 }
