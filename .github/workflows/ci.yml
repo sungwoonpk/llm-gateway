@@ -260,6 +260,12 @@ jobs:
           grep -E "^provider back .*mock-openai [0-9]+" loadtest.txt
       - name: The same with streamed answers
         run: ./llm-gateway loadtest -self -stream -rate 50 -duration 15s -min-success 0.99 -no-timeline
+      - name: A provider that hangs, with slow_after on
+        # The median of the outage must be a normal answer in milliseconds. Without slow_after it is the whole 10 s
+        # timeout, see docs/performance.md.
+        run: |
+          ./llm-gateway loadtest -self -fault '{"hang":true}' -slow-after 300ms -duration 24s -kill-at 4s -restore-at 16s -min-success 0.99 -no-timeline | tee hang.txt
+          awk '/^provider down/ { if ($6 !~ /ms$/) { print "the median of the outage is " $6; bad = 1 } found = 1 } END { exit (bad || !found) }' hang.txt
       - name: Measure what the gateway adds
         # The limit is far above what a gateway should add. It is there to catch something broken, not to grade a
         # shared runner: the real numbers are in docs/performance.md.

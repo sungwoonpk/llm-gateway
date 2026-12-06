@@ -39,6 +39,14 @@ One per provider, shared by every request.
 
 Every change of state is logged at WARN as `circuit breaker changed`.
 
+## Slow calls
+
+A breaker that counts only failures notices a provider that hangs only when the call times out: for `request_timeout`, 60 seconds by default, during which every request sent to it waits. With `slow_after` on a provider (off by default) the router also watches each call to it. A call that is still waiting for its answer after `slow_after`, which for a stream means its first chunk, is counted once as a failure against the breaker, and left running. It is not cancelled: it may still answer, and if it does the answer is used and the count is cleared like any success. If it ends in a failure, that failure is not counted a second time.
+
+Once `breaker_failures` calls have waited that long, the breaker opens and later requests skip the provider at once. The requests that were already waiting are not helped: they wait for their own timeout and then move to the next provider. What `slow_after` changes is how many requests that is, roughly `slow_after` times the request rate plus `breaker_failures`, instead of `request_timeout` times the request rate. A slow call is recorded as a try with the outcome `slow` in `llm_gateway_upstream_attempts_total` and as an event on the request's trace, when it is first counted, in addition to the outcome the call ends with. A test call of a half-open breaker that turns slow reopens the breaker at once. The measurement is in [performance.md](performance.md#when-the-provider-hangs-instead-of-failing).
+
+The setting is per provider because only the operator knows what is slow for it. Too short and healthy answers open the breaker (a plain request counts the whole generation, so a long answer is slow by this measure); too long and it does little. The configuration refuses a value that is not shorter than `request_timeout`.
+
 ## Retry budget
 
 One per provider. Every request that reaches the provider earns `retry_budget_ratio` of a retry (default 0.1, so one retry per ten requests), saved up to `retry_budget_max` (default 10). A retry on the same provider spends one. When the budget is empty the retry is skipped (`retry_budget_exhausted`) and the router moves on.
