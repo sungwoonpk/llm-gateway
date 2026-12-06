@@ -1,6 +1,6 @@
 # The mock provider
 
-`llm-gateway mock` is a stand-in for an LLM provider. It speaks the OpenAI chat-completions protocol, so the gateway cannot tell it from the real thing. Everything in this repository (tests, demo, CI) runs against it, which is why nothing here needs an account or a key.
+`llm-gateway mock` is a stand-in for an LLM provider. It speaks the OpenAI chat-completions protocol (`POST /v1/chat/completions`) and the Anthropic Messages API (`POST /v1/messages`), so the gateway cannot tell it from the real thing. The faults below apply to both. Everything in this repository (tests, demo, CI) runs against it, which is why nothing here needs an account or a key.
 
 It also does what a real provider cannot be asked to do: fail on command, in the ways a gateway has to survive.
 
@@ -9,7 +9,9 @@ llm-gateway mock -addr 127.0.0.1:9001 -name mock-openai
 llm-gateway mock -name flaky -faults '{"error_rate":0.3,"latency_ms":50}'
 ```
 
-Replies quote the question and name the provider, so a test or a demo can see who answered. Tokens are counted as words: crude, but deterministic. `max_tokens` is honoured. If `MOCK_API_KEY` is set, the mock demands it as a bearer token, which is how the gateway's provider credential is tested.
+Replies quote the question and name the provider, so a test or a demo can see who answered. Tokens are counted as words: crude, but deterministic. `max_tokens` is honoured. If `MOCK_API_KEY` is set, the mock demands it: as a bearer token on the OpenAI endpoint, as `x-api-key` on the Anthropic one. That is how the gateway's provider credentials are tested.
+
+The Anthropic endpoint is strict where the real API is strict, so that a translation that gets something wrong fails a test instead of passing quietly: unknown fields, a missing or non-positive `max_tokens`, a temperature outside 0 to 1, empty text blocks, a `system` role inside `messages` and a missing `anthropic-version` header are all refused with Anthropic's error shape (`{"type": "error", "error": {"type": ..., "message": ...}}`), and an injected 529 reads as `overloaded_error`.
 
 ## Faults
 

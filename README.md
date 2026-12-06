@@ -1,8 +1,8 @@
 # llm-gateway
 
-One OpenAI-compatible endpoint in front of several LLM providers. Teams get their own keys and model lists, requests are relayed (streamed answers too), and every request leaves one structured log line. It is a demo project: everything runs against a built-in mock provider, so it needs no account, no API key and no money.
+One OpenAI-compatible endpoint in front of several LLM providers. When a provider fails, the request moves to the next one in the chain. Teams get their own keys and model lists, streamed answers are relayed chunk by chunk, and every request leaves one structured log line. It is a demo project: everything runs against built-in mock providers, so it needs no account, no API key and no money.
 
-Status: milestone 1 of 5. Fallback routing, rate limits and budgets, metrics and a dashboard are on the [roadmap](docs/roadmap.md).
+Status: milestone 2 of 5. Rate limits and budgets, metrics and a dashboard are on the [roadmap](docs/roadmap.md).
 
 ## Why it is built this way
 
@@ -10,18 +10,20 @@ Status: milestone 1 of 5. Fallback routing, rate limits and budgets, metrics and
 |---|---|
 | OpenAI chat-completions as the front door | Any SDK works by changing a base URL, and providers become interchangeable. [Decision 0001](docs/decisions/0001-openai-compatible-front-door.md) |
 | Go, standard library only | Low overhead, many concurrent streams, nothing to patch. [Decision 0002](docs/decisions/0002-go-standard-library-json-config.md) |
-| A mock provider that can fail on command | A gateway is judged by what it does when a provider is slow, down or cut off. [Decision 0003](docs/decisions/0003-mock-first-no-paid-services.md) |
-| First chunk read before the status line | Honest error codes, and a safe place to fail over later. [Decision 0004](docs/decisions/0004-first-chunk-before-the-status-line.md) |
+| Mock providers that can fail on command | A gateway is judged by what it does when a provider is slow, down or cut off. [Decision 0003](docs/decisions/0003-mock-first-no-paid-services.md) |
+| Fail over only before the first chunk of a stream | After that, switching would splice two answers together. [Decision 0004](docs/decisions/0004-first-chunk-before-the-status-line.md) |
+| Retry some failures, move on from others, return the client's own mistakes | [Decision 0007](docs/decisions/0007-retry-and-failover-policy.md) |
+| A circuit breaker and a retry budget per provider | A dead provider costs one fast refusal, and retries cannot become a storm. [0008](docs/decisions/0008-circuit-breaker.md), [0009](docs/decisions/0009-retry-budget.md) |
 
 ## What it does
 
 - Relays `POST /v1/chat/completions`, plain and streamed, and passes unknown request fields through untouched.
-- Maps model aliases to a provider and the name that provider knows, so clients never see provider names.
+- Gives each model alias a chain of providers. The first answers while it is healthy, the others take over when it is not.
+- Speaks the OpenAI protocol (also Ollama and anything that copies it) and the Anthropic Messages API, translated both ways, streams included.
+- Retries with jittered backoff, honours `Retry-After`, stops calling a provider that keeps failing, and lets one test request through to see when it is back.
 - Authenticates team keys stored as SHA-256 hashes, with a model allow-list per team.
-- Translates upstream failures into honest statuses (429 with `Retry-After`, 502, 504) and never leaks the gateway's provider credentials.
-- Streams chunk by chunk, cancels the upstream call when the client leaves, ends a broken stream without `[DONE]`.
-- Logs one JSON line per request: team, model, provider, outcome, time to first token, tokens. Never a key or a prompt.
-- Shuts down gracefully, letting running streams finish.
+- Translates failures into honest statuses (429, 502, 503, 504, 400) and never leaks provider credentials.
+- Logs one JSON line per request: team, model, the provider that answered, every attempt, time to first token, tokens. Never a key or a prompt.
 
 ## Try it
 
@@ -29,31 +31,35 @@ Status: milestone 1 of 5. Fallback routing, rate limits and budgets, metrics and
 make demo
 ```
 
-That starts a mock provider and the gateway inside one process and walks through a plain request, a streamed one, three refusals and a provider outage. To run them as two processes:
+That starts two mock providers and the gateway inside one process, and walks through a plain request, a stream, three refusals, an outage with retries and failover, the breaker opening and closing, and everything going down. To run them as separate processes:
 
 ```
 go build -o bin/llm-gateway ./cmd/llm-gateway
 bin/llm-gateway keygen -id example                 # prints a key and a hash line
 cp examples/gateway.json gateway.json              # paste the hash into it
-bin/llm-gateway mock -name mock-openai &           # the stand-in provider, on :9001
-bin/llm-gateway serve -config gateway.json         # the gateway, on :8080
+bin/llm-gateway mock -name mock-openai &                         # :9001
+bin/llm-gateway mock -addr 127.0.0.1:9002 -name mock-anthropic & # :9002
+bin/llm-gateway serve -config gateway.json                       # the gateway, :8080
 ```
 
 | To do this | Do this |
 |---|---|
 | Send a request | `curl localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" -d '{"model":"smart","messages":[{"role":"user","content":"hi"}]}'` |
-| Take the mock provider down | `curl -X PUT localhost:9001/__mock/faults -d '{"error_rate":1,"error_status":503}'` |
-| Add a team or a key | [docs/configuration.md](docs/configuration.md) |
-| Point a model at Ollama | Add a provider with `base_url` `http://127.0.0.1:11434/v1`, see [examples/gateway.json](examples/gateway.json) |
+| Take the first provider down | `curl -X PUT localhost:9001/__mock/faults -d '{"error_rate":1,"error_status":503}'` |
+| See who answered | Look at the `X-Gateway-Provider` and `X-Gateway-Attempts` headers, or the `attempts` field of the log line |
+| Add a fallback or change the retry policy | [docs/configuration.md](docs/configuration.md) |
+| Point a model at Ollama | A provider with `base_url` `http://127.0.0.1:11434/v1`, see [examples/gateway.json](examples/gateway.json) |
 | Run every check CI runs | `make check` |
 
 ## Docs
 
 | Doc | Contents |
 |---|---|
+| [docs/routing.md](docs/routing.md) | What is retried, what fails over, the breaker, the budget, streams |
 | [docs/architecture.md](docs/architecture.md) | Request flow, packages, streaming, error mapping, the access log |
 | [docs/configuration.md](docs/configuration.md) | Every setting |
 | [docs/api.md](docs/api.md) | Endpoints, headers, error codes |
+| [docs/anthropic-translation.md](docs/anthropic-translation.md) | What survives the translation to the Anthropic API, and what does not |
 | [docs/mock-provider.md](docs/mock-provider.md) | The mock and its fault injection |
 | [docs/development.md](docs/development.md) | Make targets, CI jobs, how it is tested |
 | [docs/roadmap.md](docs/roadmap.md) | Milestones, what is missing, what is unverified |
@@ -61,4 +67,4 @@ bin/llm-gateway serve -config gateway.json         # the gateway, on :8080
 
 ## Honest status
 
-All tests (with the race detector) pass against the mock, and CI also runs the gateway and the mock as separate processes. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** There is one provider per model for now, so a provider outage is an error for the client until milestone 2.
+All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** The Anthropic translation does not cover tool calls yet: those requests need an OpenAI-protocol provider in the chain.
