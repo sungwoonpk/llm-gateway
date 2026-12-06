@@ -152,9 +152,29 @@ func TestAHedgeIsOnlyStartedWhereItCanHelp(t *testing.T) {
 	}
 }
 
+func TestOnceTheBreakerIsOpenHedgingIsAFailoverAndCostsNoBudget(t *testing.T) {
+	g := newSlowRig(t, 1, "a", "b") // one slow call opens a's breaker
+	for g.r.state["a"].budget.TryRetry() {
+	}
+	a, b := newHanging("a"), newHanging("b")
+	done := g.chatAsync(hedgeTargets(a, b))
+	g.ts.waitFor(t, 1)
+	g.ts.fire()
+	<-b.started // started although a has no retries left to spend
+	b.release <- nil
+	if out := <-done; out.err != nil || out.res.Provider != "b" {
+		t.Fatalf("%v %q", out.err, out.res.Provider)
+	}
+	if g.breaker("a") != Open {
+		t.Fatalf("%v", g.breaker("a"))
+	}
+}
+
 func TestAHedgeThatCouldNotStartLeavesAHalfOpenBreakerFree(t *testing.T) {
-	g := newSlowRig(t, 1, "a", "b")
-	g.r.state["b"].breaker.Failure() // b is open
+	g := newSlowRig(t, 5, "a", "b") // a stays closed after one slow call, so the hedge has to be paid for
+	for range 5 {
+		g.r.state["b"].breaker.Failure() // b is open
+	}
 	g.clock.Advance(11 * time.Second)
 	for g.r.state["a"].budget.TryRetry() { // and a has no retries to spend on a hedge
 	}
@@ -162,13 +182,15 @@ func TestAHedgeThatCouldNotStartLeavesAHalfOpenBreakerFree(t *testing.T) {
 	done := g.chatAsync(hedgeTargets(a, b))
 	g.ts.waitFor(t, 1)
 	g.ts.fire()
-	eventually(t, "a is counted as slow", func() bool { return g.breaker("a") == Open })
+	eventually(t, "a is counted as slow", func() bool { return g.failures("a") == 1 })
 	// Asking b's breaker for permission took its test slot. Without a hedge nobody will ever report back, so it must be
 	// given back, or b would be shut out until the stale test is replaced.
-	if !g.r.state["b"].breaker.Allow() {
-		t.Fatal("b's half-open breaker is still held by a hedge that never ran")
-	}
-	g.r.state["b"].breaker.Ignore()
+	eventually(t, "b's test slot is given back", func() bool {
+		br := g.r.state["b"].breaker
+		br.mu.Lock()
+		defer br.mu.Unlock()
+		return !br.probing
+	})
 	a.release <- errTimeout
 	b.release <- nil // a failed, so the chain goes on to b the ordinary way, and b answers
 	<-done

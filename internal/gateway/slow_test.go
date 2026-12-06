@@ -20,7 +20,7 @@ import (
 )
 
 // slowChain is a gateway with a first provider that hangs and a second that is fine, and a slow_after on the first.
-func slowChain(t *testing.T, slowAfter string) (*httptest.Server, *Gateway, *metrics.Metrics) {
+func slowChain(t *testing.T, slowAfter string, hedge bool) (*httptest.Server, *Gateway, *metrics.Metrics) {
 	t.Helper()
 	hang := httptest.NewServer(mock.New(mock.Options{Name: "mock1", Faults: mock.Faults{Hang: true}}))
 	ok := httptest.NewServer(mock.New(mock.Options{Name: "mock2"}))
@@ -29,7 +29,7 @@ func slowChain(t *testing.T, slowAfter string) (*httptest.Server, *Gateway, *met
 
 	field := ""
 	if slowAfter != "" {
-		field = fmt.Sprintf(`, "slow_after": %q`, slowAfter)
+		field = fmt.Sprintf(`, "slow_after": %q, "hedge": %t`, slowAfter, hedge)
 	}
 	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
 		"routing": {"breaker_failures": 2, "breaker_open_for": "1m"},
@@ -65,7 +65,7 @@ func post(url string) (*http.Response, error) {
 }
 
 func TestAProviderThatHangsIsGivenUpOnAfterSlowAfterNotAfterTheTimeout(t *testing.T) {
-	srv, gw, m := slowChain(t, "100ms")
+	srv, gw, m := slowChain(t, "100ms", false)
 
 	// Two requests go to the hanging provider and wait.
 	var wg sync.WaitGroup
@@ -128,7 +128,7 @@ func TestAProviderThatHangsIsGivenUpOnAfterSlowAfterNotAfterTheTimeout(t *testin
 }
 
 func TestWithoutSlowAfterAHangingProviderCostsTheWholeTimeout(t *testing.T) {
-	srv, gw, _ := slowChain(t, "")
+	srv, gw, _ := slowChain(t, "", false)
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Add(1)
@@ -145,4 +145,54 @@ func TestWithoutSlowAfterAHangingProviderCostsTheWholeTimeout(t *testing.T) {
 		t.Fatalf("the breaker is %v: nothing has failed yet, so it must not have moved", st)
 	}
 	wg.Wait()
+}
+
+func TestAHedgeAnswersWhileTheSlowProviderIsStillHanging(t *testing.T) {
+	srv, gw, m := slowChain(t, "100ms", true)
+	start := time.Now()
+	resp, err := post(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readAll(t, resp.Body)
+	took := time.Since(start)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Gateway-Provider") != "mock2" || !strings.Contains(body, "mock2") {
+		t.Fatalf("%d from %q: %s", resp.StatusCode, resp.Header.Get("X-Gateway-Provider"), body)
+	}
+	// The hanging provider's timeout is 1.5 s. The answer came from the hedge, shortly after slow_after.
+	if took > 800*time.Millisecond {
+		t.Fatalf("took %v: the request waited for the hanging provider", took)
+	}
+	if got := resp.Header.Get("X-Gateway-Attempts"); got != "2" {
+		t.Fatalf("X-Gateway-Attempts = %q, want 2 (the slow call and its hedge)", got)
+	}
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	page := rec.Body.String()
+	for _, want := range []string{
+		`llm_gateway_upstream_attempts_total{outcome="slow",provider="mock1"} 1`,
+		`llm_gateway_upstream_attempts_total{outcome="hedge_lost",provider="mock1"} 1`,
+		`llm_gateway_upstream_attempts_total{outcome="ok",provider="mock2"} 1`,
+		`llm_gateway_fallbacks_total{model="smart",provider="mock2"} 1`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page lacks %s", want)
+		}
+	}
+	_ = gw
+}
+
+func TestAHedgedStreamIsServedByTheProviderThatAnswered(t *testing.T) {
+	srv, _, _ := slowChain(t, "100ms", true)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(askStream))
+	req.Header.Set("Authorization", "Bearer "+keyA)
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Gateway-Provider") != "mock2" || !strings.Contains(body, "[DONE]") || time.Since(start) > 800*time.Millisecond {
+		t.Fatalf("%d from %q after %v: %s", resp.StatusCode, resp.Header.Get("X-Gateway-Provider"), time.Since(start), body)
+	}
 }

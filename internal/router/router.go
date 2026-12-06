@@ -559,8 +559,9 @@ type raceResult struct {
 // once. If the target also has Hedge, the next target in the chain is called at the same moment, and whichever
 // answers first is used. The loser is cancelled, and a stream that the loser had already opened is closed.
 //
-// A hedge is extra load on a provider, so it is paid for from the slow provider's retry budget, it only goes to a
-// different provider whose breaker lets it through, and it counts against the request's limit of attempts. The
+// A hedge is extra load on a provider, so it is paid for from the slow provider's retry budget (unless the slow calls
+// have opened that provider's breaker, which makes it a failover), it only goes to a different provider whose breaker
+// lets it through, and it counts against the request's limit of attempts. The
 // breaker of a hedge that loses is not touched: being cancelled says nothing about the provider.
 //
 // The result's slow field tells the caller that the call was counted already, so that it does not count its end a
@@ -606,7 +607,11 @@ func (r *Router) call(ctx, actx context.Context, cancel context.CancelFunc, targ
 		rr.callDone = <-pch
 		return rr
 	}
-	if !st.budget.TryRetry() {
+	// A hedge on a provider that is merely slow duplicates a call that may well succeed, so it is paid for from the
+	// retry budget. Once the slow calls have opened the provider's breaker it is not a duplicate any more but a
+	// failover of a call to a provider that is considered down, and it is free: without that, a pile of calls waiting
+	// on a hung provider would be rescued only as fast as the budget refills.
+	if st.breaker.State() != Open && !st.budget.TryRetry() {
 		nst.breaker.Ignore() // Allow may have taken the test slot of a half-open breaker
 		rr.callDone = <-pch
 		return rr
