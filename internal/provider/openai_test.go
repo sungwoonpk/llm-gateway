@@ -289,9 +289,9 @@ func TestSSEParsing(t *testing.T) {
 		"multi-line data":           {"data: {\"a\":\ndata: 1}\n\ndata: [DONE]\n\n", []string{"{\"a\":\n1}"}, ""},
 		"extra blank lines":         {"\n\ndata: {\"a\":1}\n\n\n\ndata: [DONE]\n\n", []string{`{"a":1}`}, ""},
 		"nothing after done":        {"data: [DONE]\n\ndata: {\"late\":1}\n\n", nil, ""},
-		"no DONE":                   {"data: {\"a\":1}\n\n", []string{`{"a":1}`}, "before [DONE]"},
-		"empty body":                {"", nil, "before [DONE]"},
-		"unfinished last event":     {"data: {\"a\":1}\n\ndata: {\"b\":2}", []string{`{"a":1}`}, "before [DONE]"},
+		"no DONE":                   {"data: {\"a\":1}\n\n", []string{`{"a":1}`}, "before it was finished"},
+		"empty body":                {"", nil, "before it was finished"},
+		"unfinished last event":     {"data: {\"a\":1}\n\ndata: {\"b\":2}", []string{`{"a":1}`}, "before it was finished"},
 		"error event":               {"data: {\"error\":{\"message\":\"overloaded\"}}\n\n", nil, "overloaded"},
 		"error event after content": {"data: {\"a\":1}\n\ndata: {\"error\":{\"message\":\"boom\"}}\n\n", []string{`{"a":1}`}, "boom"},
 	}
