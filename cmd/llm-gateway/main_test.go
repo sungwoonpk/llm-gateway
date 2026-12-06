@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,6 +22,7 @@ import (
 	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/gateway"
 	"github.com/sungwoonpk/llm-gateway/internal/mock"
 )
@@ -597,5 +600,68 @@ func TestAMetricsPortThatIsTakenStopsStartUp(t *testing.T) {
 	var errOut bytes.Buffer
 	if code := run(context.Background(), []string{"serve", "-config", path}, upKey, io.Discard, &errOut); code != 1 || !strings.Contains(errOut.String(), "address already in use") {
 		t.Fatalf("%d %q", code, errOut.String())
+	}
+}
+
+func TestTheComposeExampleHangsTogether(t *testing.T) {
+	dir := "../../examples/compose"
+	cfg, err := config.Load(dir + "/gateway.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(dir + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// The demo keys are published in the script and the README, so the hashes in the configuration must be theirs.
+	traffic, _ := os.ReadFile("../../scripts/send-traffic.sh")
+	for _, tc := range []struct{ team, key string }{{"search", "lgw-compose-demo-key"}, {"interns", "lgw-compose-interns-key"}} {
+		var found bool
+		for _, team := range cfg.Teams {
+			if team.Name == tc.team && team.Keys[0].SHA256 == gateway.HashKey(tc.key) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("team %s does not have the key %s", tc.team, tc.key)
+		}
+		if !strings.Contains(string(traffic), tc.key) {
+			t.Errorf("scripts/send-traffic.sh does not use %s", tc.key)
+		}
+	}
+	// Prometheus must scrape the port the gateway serves metrics on, and the gateway must send spans to the port
+	// Tempo receives them on, under the names compose gives the services.
+	_, metricsPort, _ := net.SplitHostPort(cfg.Observability.MetricsListen)
+	if !strings.Contains(read("prometheus.yml"), "gateway:"+metricsPort) {
+		t.Errorf("prometheus.yml does not scrape gateway:%s", metricsPort)
+	}
+	u, _ := url.Parse(cfg.Observability.Tracing.OTLPEndpoint)
+	if u.Hostname() != "tempo" || !strings.Contains(read("tempo.yaml"), "0.0.0.0:"+u.Port()) {
+		t.Errorf("the gateway sends spans to %s, which Tempo does not receive on", u.Host)
+	}
+	compose := read("compose.yaml")
+	for _, want := range []string{"redis:", "tempo:", "prometheus:", "grafana:", "mock-openai:", "mock-anthropic:", "gateway:"} {
+		if !strings.Contains(compose, "\n  "+want) {
+			t.Errorf("compose.yaml has no service %s", want)
+		}
+	}
+	if cfg.Limiter.Redis == nil || cfg.Limiter.Redis.Addr != "redis:6379" {
+		t.Errorf("the limiter should use the redis service: %+v", cfg.Limiter.Redis)
+	}
+	for _, p := range cfg.Providers {
+		if !strings.Contains(compose, strings.TrimPrefix(strings.SplitN(p.BaseURL, "/v1", 2)[0], "http://")[len(p.Name):]) {
+			t.Errorf("provider %s at %s: its port is not in compose.yaml", p.Name, p.BaseURL)
+		}
+	}
+	for _, f := range []string{"grafana/provisioning/datasources/datasources.yml", "grafana/provisioning/dashboards/dashboards.yml"} {
+		if !strings.Contains(read(f), "apiVersion: 1") {
+			t.Errorf("%s is not a Grafana provisioning file", f)
+		}
+	}
+	if !strings.Contains(read("grafana/provisioning/datasources/datasources.yml"), "uid: prometheus") {
+		t.Error("the dashboard refers to a datasource with the uid prometheus")
 	}
 }
