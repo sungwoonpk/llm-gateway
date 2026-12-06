@@ -253,9 +253,9 @@ func setLimitHeaders(w http.ResponseWriter, scopes []scope, ds []limiter.Decisio
 	}
 }
 
-// costOf is what a finished request cost in dollars, from the usage the provider reported and the price of the target
-// that answered. It is zero when either is missing.
-func (g *Gateway) costOf(in *info) float64 {
+// costMicros is what a finished request cost in millionths of a dollar, from the usage the provider reported and the
+// price of the target that answered. It is zero when either is missing.
+func (g *Gateway) costMicros(in *info) int64 {
 	if in.usage == nil {
 		return 0
 	}
@@ -263,8 +263,11 @@ func (g *Gateway) costOf(in *info) float64 {
 	if !ok {
 		return 0
 	}
-	return float64(costOf(p, int64(in.usage.PromptTokens), int64(in.usage.CompletionTokens))) / 1e6
+	return costOf(p, int64(in.usage.PromptTokens), int64(in.usage.CompletionTokens))
 }
+
+// costOf is that cost in dollars.
+func (g *Gateway) costOf(in *info) float64 { return float64(g.costMicros(in)) / 1e6 }
 
 // settle replaces the reservation with what the request really used. A request that failed before any answer reached
 // the client gives everything back.

@@ -22,6 +22,7 @@ import (
 	"github.com/sungwoonpk/llm-gateway/internal/config"
 	"github.com/sungwoonpk/llm-gateway/internal/limiter"
 	"github.com/sungwoonpk/llm-gateway/internal/router"
+	"github.com/sungwoonpk/llm-gateway/internal/usage"
 )
 
 // route is the chain of providers behind one model alias.
@@ -54,6 +55,8 @@ type Gateway struct {
 	limits  map[string]limiter.Limits   // by team name
 	keyLims map[identity]limiter.Limits // by team and key id, only for keys that have limits of their own
 	prices  map[priceKey]config.Price
+	usage   *usage.Ledger
+	now     func() time.Time
 }
 
 // New wires the configuration to the providers. providers is keyed by provider name. The options are for the router,
@@ -69,6 +72,9 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 		keyLims: map[identity]limiter.Limits{},
 		tel:     newTelemetry(),
 		prices:  map[priceKey]config.Price{},
+		now:     time.Now,
+		// Replaced by SetUsage when the totals are shared through Redis.
+		usage: usage.New(usage.NewMemory(nil), usage.Options{Log: log}),
 		// Replaced by SetLimiter when the counters are shared through Redis.
 		limiter: limiter.New(limiter.Options{Log: log}),
 	}
@@ -120,6 +126,7 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 	g.mux = http.NewServeMux()
 	g.mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
 	g.mux.HandleFunc("GET /v1/models", g.listModels)
+	g.mux.HandleFunc("GET /v1/usage", g.keyUsage)
 	g.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok\n")
@@ -180,6 +187,7 @@ type ctxKey struct{}
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	began := g.now() // the same moment on the gateway's own clock, which is what decides the day a request belongs to
 	in := &info{id: requestID(r), outcome: "ok"}
 	w.Header().Set("X-Request-Id", in.id)
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
@@ -191,6 +199,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g.mux.ServeHTTP(rec, r.WithContext(context.WithValue(ctx, ctxKey{}, in)))
 	g.tel.end(span, in, rec.status, time.Since(start), g.costOf(in))
+	g.recordUsage(r, in, began)
 
 	attrs := []any{
 		"request_id", in.id, "method", r.Method, "path", r.URL.Path, "status", rec.status,
