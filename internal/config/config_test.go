@@ -1,0 +1,147 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const hashA = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8"
+const hashB = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+
+func valid() string {
+	return `{
+	  "providers": [{"name": "p1", "base_url": "http://127.0.0.1:9001/v1/"}],
+	  "models": [{"alias": "smart", "provider": "p1", "model": "m"}],
+	  "teams": [{"name": "t1", "models": ["smart"], "keys": [{"id": "k1", "sha256": "` + hashA + `"}]}]
+	}`
+}
+
+func TestParseAppliesDefaults(t *testing.T) {
+	c, err := Parse([]byte(valid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Providers[0]
+	if c.Listen != defaultListen || c.MaxBodyBytes != defaultMaxBody || c.ShutdownTimeout.Duration != defaultShutdown {
+		t.Fatalf("top-level defaults missing: %+v", c)
+	}
+	if p.Type != ProviderTypeOpenAI || p.RequestTimeout.Duration != defaultRequestTimeout || p.StreamIdleTimeout.Duration != defaultStreamIdle {
+		t.Fatalf("provider defaults missing: %+v", p)
+	}
+	if p.BaseURL != "http://127.0.0.1:9001/v1" {
+		t.Fatalf("trailing slash kept: %q", p.BaseURL)
+	}
+}
+
+func TestParseReadsDurations(t *testing.T) {
+	body := strings.Replace(valid(), `"base_url"`, `"request_timeout": "5s", "stream_idle_timeout": "250ms", "base_url"`, 1)
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Providers[0].RequestTimeout.Duration != 5*time.Second || c.Providers[0].StreamIdleTimeout.Duration != 250*time.Millisecond {
+		t.Fatalf("%+v", c.Providers[0])
+	}
+}
+
+func TestParseRejects(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		want string
+	}{
+		"unknown field":      {strings.Replace(valid(), `"providers"`, `"provders": [], "providers"`, 1), "unknown field"},
+		"trailing data":      {valid() + ` {}`, "unexpected data"},
+		"not json":           {`listen: x`, "invalid character"},
+		"bad duration":       {strings.Replace(valid(), `"base_url"`, `"request_timeout": "soon", "base_url"`, 1), "invalid duration"},
+		"number duration":    {strings.Replace(valid(), `"base_url"`, `"request_timeout": 5, "base_url"`, 1), "must be a string"},
+		"negative duration":  {strings.Replace(valid(), `"base_url"`, `"request_timeout": "-1s", "base_url"`, 1), "must be positive"},
+		"unknown type":       {strings.Replace(valid(), `"base_url"`, `"type": "carrier-pigeon", "base_url"`, 1), "unknown type"},
+		"bad url":            {strings.Replace(valid(), `http://127.0.0.1:9001/v1/`, `ftp://nowhere`, 1), "http or https"},
+		"unknown provider":   {strings.Replace(valid(), `"provider": "p1"`, `"provider": "p9"`, 1), `provider "p9" is not defined`},
+		"unknown team model": {strings.Replace(valid(), `"models": ["smart"]`, `"models": ["ghost"]`, 1), `model "ghost" is not defined`},
+		"short hash":         {strings.Replace(valid(), hashA, "abc", 1), "64 lower-case hex"},
+		"upper-case hash":    {strings.Replace(valid(), hashA, strings.ToUpper(hashA), 1), "64 lower-case hex"},
+		"no key":             {strings.Replace(valid(), `"keys": [{"id": "k1", "sha256": "`+hashA+`"}]`, `"keys": []`, 1), "at least one key"},
+		"tiny body limit":    {strings.Replace(valid(), `"providers"`, `"max_body_bytes": 10, "providers"`, 1), "max_body_bytes"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.body))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateReportsEverythingAtOnce(t *testing.T) {
+	_, err := Parse([]byte(`{"providers": [{"name": "", "base_url": "x"}], "models": [], "teams": []}`))
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"name is required", "http or https", "at least one model", "at least one team"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
+	}
+}
+
+func TestDuplicates(t *testing.T) {
+	dupProvider := strings.Replace(valid(), `"providers": [`, `"providers": [{"name": "p1", "base_url": "http://x"},`, 1)
+	dupModel := strings.Replace(valid(), `"models": [`, `"models": [{"alias": "smart", "provider": "p1", "model": "m"},`, 1)
+	dupTeam := strings.Replace(valid(), `"teams": [`, `"teams": [{"name": "t1", "keys": [{"id": "z", "sha256": "`+hashB+`"}]},`, 1)
+	dupKey := strings.Replace(valid(), `"teams": [`, `"teams": [{"name": "t2", "keys": [{"id": "z", "sha256": "`+hashA+`"}]},`, 1)
+	for name, tc := range map[string]struct{ body, want string }{
+		"provider": {dupProvider, "defined twice"},
+		"model":    {dupModel, "defined twice"},
+		"team":     {dupTeam, "defined twice"},
+		"key":      {dupKey, "already belongs to"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoad(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(path, []byte(valid()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatal("expected an error for a missing file")
+	}
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(bad, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), "bad.json") {
+		t.Fatalf("the error should name the file: %v", err)
+	}
+	huge := filepath.Join(dir, "huge.json")
+	if err := os.WriteFile(huge, []byte(strings.Repeat(" ", maxConfigBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(huge); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("expected a size error: %v", err)
+	}
+}
+
+func TestDurationRoundTrip(t *testing.T) {
+	b, err := Duration{90 * time.Second}.MarshalJSON()
+	if err != nil || string(b) != `"1m30s"` {
+		t.Fatalf("%s %v", b, err)
+	}
+}
