@@ -1,0 +1,76 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"time"
+
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/sungwoonpk/llm-gateway/internal/config"
+	"github.com/sungwoonpk/llm-gateway/internal/gateway"
+	"github.com/sungwoonpk/llm-gateway/internal/httpserve"
+	"github.com/sungwoonpk/llm-gateway/internal/metrics"
+	"github.com/sungwoonpk/llm-gateway/internal/tracing"
+)
+
+// startTelemetry turns on what the configuration asks for: a metrics page on its own listener, and trace export. It
+// returns a function that stops both, sending the spans that are still waiting.
+func startTelemetry(ctx context.Context, cfg *config.Config, gw *gateway.Gateway, log *slog.Logger) (stop func(), err error) {
+	o := cfg.Observability
+	var m *metrics.Metrics
+	var tp trace.TracerProvider
+	var tracer *tracing.Provider
+	var stopMetrics = func() {}
+
+	if o.MetricsListen != "" {
+		ln, err := net.Listen("tcp", o.MetricsListen)
+		if err != nil {
+			return nil, err
+		}
+		m = metrics.New()
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", m.Handler())
+		mctx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := httpserve.Serve(mctx, ln, mux, time.Second); err != nil {
+				log.Error("the metrics listener stopped with an error", "error", err.Error())
+			}
+		}()
+		stopMetrics = func() { cancel(); <-done }
+		log.Info("serving metrics", "addr", ln.Addr().String(), "path", "/metrics")
+	}
+
+	if t := o.Tracing; t != nil {
+		tracer, err = tracing.New(ctx, tracing.Options{Endpoint: t.OTLPEndpoint, ServiceName: t.ServiceName, SampleRatio: *t.SampleRatio})
+		if err != nil {
+			stopMetrics()
+			return nil, err
+		}
+		tp = tracer.TracerProvider()
+		// Only the scheme and host are logged: an endpoint may carry credentials.
+		attrs := []any{"service", t.ServiceName, "sample_ratio", *t.SampleRatio}
+		if u, err := url.Parse(t.OTLPEndpoint); err == nil {
+			attrs = append(attrs, "endpoint", u.Scheme+"://"+u.Host)
+		}
+		log.Info("exporting traces", attrs...)
+	}
+
+	gw.SetTelemetry(m, tp)
+	return func() {
+		stopMetrics()
+		if tracer != nil {
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := tracer.Shutdown(sctx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Warn("some spans could not be sent before shutdown", "error", err.Error())
+			}
+		}
+	}, nil
+}

@@ -39,14 +39,15 @@ func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.String()
 
 // Config is the whole configuration file.
 type Config struct {
-	Listen          string     `json:"listen"`
-	MaxBodyBytes    int64      `json:"max_body_bytes"`
-	ShutdownTimeout Duration   `json:"shutdown_timeout"`
-	Routing         Routing    `json:"routing"`
-	Limiter         Limiter    `json:"limiter"`
-	Providers       []Provider `json:"providers"`
-	Models          []Model    `json:"models"`
-	Teams           []Team     `json:"teams"`
+	Listen          string        `json:"listen"`
+	MaxBodyBytes    int64         `json:"max_body_bytes"`
+	ShutdownTimeout Duration      `json:"shutdown_timeout"`
+	Routing         Routing       `json:"routing"`
+	Limiter         Limiter       `json:"limiter"`
+	Observability   Observability `json:"observability"`
+	Providers       []Provider    `json:"providers"`
+	Models          []Model       `json:"models"`
+	Teams           []Team        `json:"teams"`
 }
 
 // Routing is how hard the gateway tries before it gives up on a request. Every field has a default.
@@ -64,6 +65,24 @@ type Routing struct {
 	// (retries only from the starting allowance) and must be told apart from "not set".
 	RetryBudgetRatio *float64 `json:"retry_budget_ratio"`
 	RetryBudgetMax   float64  `json:"retry_budget_max"`
+}
+
+// Observability is what the gateway reports about itself. Both parts are off unless configured.
+type Observability struct {
+	// MetricsListen is an address such as "127.0.0.1:9464" on which GET /metrics serves Prometheus metrics. It is a
+	// separate listener from the API on purpose: the page names teams and models, and is not for clients.
+	MetricsListen string   `json:"metrics_listen"`
+	Tracing       *Tracing `json:"tracing"`
+}
+
+// Tracing sends OpenTelemetry spans to an OTLP/HTTP receiver.
+type Tracing struct {
+	// OTLPEndpoint is the base URL of the receiver, such as "http://tempo:4318". Spans are posted to its /v1/traces.
+	OTLPEndpoint string `json:"otlp_endpoint"`
+	ServiceName  string `json:"service_name"`
+	// SampleRatio is the share of new traces kept, between 0 and 1. A pointer, because 0 is a real setting. A request
+	// that arrives with a trace its caller has already decided on follows the caller.
+	SampleRatio *float64 `json:"sample_ratio"`
 }
 
 // Limiter is how the per-team limits are kept. Without a redis block the counters live in this process, which is right
@@ -257,6 +276,15 @@ func (c *Config) applyDefaults() {
 			rd.Timeout.Duration = 50 * time.Millisecond
 		}
 	}
+	if t := c.Observability.Tracing; t != nil {
+		if t.ServiceName == "" {
+			t.ServiceName = "llm-gateway"
+		}
+		if t.SampleRatio == nil {
+			one := 1.0
+			t.SampleRatio = &one
+		}
+	}
 	for i := range c.Teams {
 		if tl := c.Teams[i].Limits; tl != nil && tl.BudgetUSD > 0 && tl.BudgetPeriod == "" {
 			tl.BudgetPeriod = "day"
@@ -382,6 +410,22 @@ func (c *Config) Validate() error {
 		}
 		if rd.DB < 0 {
 			bad("limiter: redis db must not be negative")
+		}
+	}
+
+	if ml := c.Observability.MetricsListen; ml != "" {
+		if h, port, err := net.SplitHostPort(ml); err != nil || h == "" || port == "" {
+			bad("observability: metrics_listen %q must be host:port", ml)
+		} else if ml == c.Listen && port != "0" {
+			bad("observability: metrics_listen must not be the same address as listen: the metrics page is not for clients")
+		}
+	}
+	if t := c.Observability.Tracing; t != nil {
+		if u, err := url.Parse(t.OTLPEndpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			bad("observability: tracing otlp_endpoint %q must be an http or https URL", t.OTLPEndpoint)
+		}
+		if t.SampleRatio != nil && (*t.SampleRatio < 0 || *t.SampleRatio > 1) {
+			bad("observability: tracing sample_ratio must be between 0 and 1")
 		}
 	}
 

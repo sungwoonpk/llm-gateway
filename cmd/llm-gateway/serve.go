@@ -61,6 +61,12 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 	}
 	defer func() { _ = closer.Close() }()
 	gw.SetLimiter(lim)
+	stopTelemetry, err := startTelemetry(ctx, cfg, gw, log)
+	if err != nil {
+		fmt.Fprintln(stderr, "serve:", err)
+		return 1
+	}
+	defer stopTelemetry()
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		fmt.Fprintln(stderr, "serve:", err)
