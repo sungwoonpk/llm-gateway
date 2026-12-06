@@ -120,6 +120,23 @@ func (b *Breaker) Success() {
 	}
 }
 
+// Started records a streamed answer whose first chunk has arrived: the provider responds, so a half-open breaker
+// closes, but the answer is not yet known to be good, so a closed breaker keeps its count of failures. A provider that
+// starts every stream and breaks it halfway is a failing provider, and resetting the count at the first chunk would
+// hide that. A stream that ends cleanly calls Success.
+func (b *Breaker) Started() {
+	b.mu.Lock()
+	var notify func()
+	if b.state == HalfOpen {
+		notify = b.transition(Closed)
+		b.failures, b.probing = 0, false
+	}
+	b.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
 // Failure records a call that showed the provider is not working. It opens the breaker after enough of them in a row,
 // and reopens a half-open one at once: the provider is still down.
 func (b *Breaker) Failure() {

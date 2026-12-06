@@ -190,6 +190,38 @@ func TestBreakerLateReportsWhileOpenAreIgnored(t *testing.T) {
 	}
 }
 
+func TestBreakerStartedClosesAHalfOpenBreakerButKeepsTheCount(t *testing.T) {
+	clock := newClock()
+	b := newBreaker(clock, nil)
+	mustAllow(t, b)
+	b.Failure()
+	mustAllow(t, b)
+	b.Failure()
+	mustAllow(t, b)
+	b.Started() // a stream began: not yet proof of anything
+	mustAllow(t, b)
+	b.Failure() // the third failure in a row, the stream in between did not clear the count
+	if b.State() != Open {
+		t.Fatalf("state %s", b.State())
+	}
+	clock.Advance(10 * time.Second)
+	mustAllow(t, b)
+	b.Started()
+	if b.State() != Closed {
+		t.Fatalf("a first chunk from the test request should close the breaker, state %s", b.State())
+	}
+	b.Started() // and in the open state it does nothing
+	b2 := newBreaker(clock, nil)
+	for i := 0; i < 3; i++ {
+		mustAllow(t, b2)
+		b2.Failure()
+	}
+	b2.Started()
+	if b2.State() != Open {
+		t.Fatal("a late first chunk must not close an open breaker")
+	}
+}
+
 func TestBreakerRetryAfterIsZeroUnlessOpen(t *testing.T) {
 	b := newBreaker(newClock(), nil)
 	if b.RetryAfter() != 0 {
