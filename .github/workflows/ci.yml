@@ -266,6 +266,12 @@ jobs:
         run: |
           ./llm-gateway loadtest -self -fault '{"hang":true}' -slow-after 300ms -duration 24s -kill-at 4s -restore-at 16s -min-success 0.99 -no-timeline | tee hang.txt
           awk '/^provider down/ { if ($6 !~ /ms$/) { print "the median of the outage is " $6; bad = 1 } found = 1 } END { exit (bad || !found) }' hang.txt
+      - name: A provider that hangs, with hedging on
+        # The slowest requests of the outage must be in milliseconds: the ones already waiting when the breaker opened
+        # are answered by the second provider after slow_after, not after the 10 s timeout.
+        run: |
+          ./llm-gateway loadtest -self -fault '{"hang":true}' -slow-after 300ms -hedge -duration 24s -kill-at 4s -restore-at 16s -min-success 0.99 -no-timeline | tee hedge.txt
+          awk '/^provider down/ { if ($7 !~ /ms$/) { print "the p99 of the outage is " $7; bad = 1 } found = 1 } END { exit (bad || !found) }' hedge.txt
       - name: Measure what the gateway adds
         # The limit is far above what a gateway should add. It is there to catch something broken, not to grade a
         # shared runner: the real numbers are in docs/performance.md.

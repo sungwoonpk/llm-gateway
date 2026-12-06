@@ -124,6 +124,10 @@ type Provider struct {
 	// that long for an answer (for a stream, for its first chunk), without waiting for it to end. The call itself is
 	// left running. It is off by default because only the operator knows how long this provider normally takes.
 	SlowAfter Duration `json:"slow_after"`
+	// Hedge, which needs SlowAfter, makes a call that turns slow also start a call to the next provider in the chain,
+	// without cancelling it. The first to answer is used and the other is cancelled. It costs a second call, so it is
+	// off by default.
+	Hedge bool `json:"hedge"`
 	// DefaultMaxTokens is used for type "anthropic" when the client sets no limit, because that API requires one.
 	DefaultMaxTokens int `json:"default_max_tokens"`
 }
@@ -335,6 +339,9 @@ func (c *Config) Validate() error {
 		}
 		if p.SlowAfter.Duration >= p.RequestTimeout.Duration && p.SlowAfter.Duration > 0 {
 			bad("%s: slow_after must be shorter than request_timeout (%s), or left out", where, p.RequestTimeout.Duration)
+		}
+		if p.Hedge && p.SlowAfter.Duration == 0 {
+			bad("%s: hedge needs slow_after, which says when a call counts as slow", where)
 		}
 		if p.DefaultMaxTokens < 0 || (p.DefaultMaxTokens > 0 && p.Type != ProviderTypeAnthropic) {
 			bad("%s: default_max_tokens must not be negative, and only applies to type %q", where, ProviderTypeAnthropic)

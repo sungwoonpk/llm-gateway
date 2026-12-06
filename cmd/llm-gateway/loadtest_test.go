@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -73,7 +74,7 @@ func TestLoadtestFailsWhenTheSuccessRateIsBelowTheBar(t *testing.T) {
 
 func TestLoadtestDrivesARunningGatewayAndPutsTheFaultsBack(t *testing.T) {
 	stack, err := startSelf(context.Background(), selfOptions{
-		OpenAI: mock.Faults{LatencyMs: 7, ChunkDelayMs: 1}, Claude: mock.Faults{LatencyMs: 9}, Config: func(o, c string) string { return loadtestConfig(o, c, 0) },
+		OpenAI: mock.Faults{LatencyMs: 7, ChunkDelayMs: 1}, Claude: mock.Faults{LatencyMs: 9}, Config: func(o, c string) string { return loadtestConfig(o, c, 0, false) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,6 +127,48 @@ func TestLoadtestSlowAfterShortensWhatAHangingProviderCosts(t *testing.T) {
 	}
 }
 
+// providerCalls reads the "calls the providers received ... N in all for M requests sent" line.
+func providerCalls(t *testing.T, out string) (calls, sent int) {
+	t.Helper()
+	m := regexp.MustCompile(`(\d+) in all for (\d+) requests sent`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no line about the calls the providers received:\n%s", out)
+	}
+	if _, err := fmt.Sscan(m[1]+" "+m[2], &calls, &sent); err != nil {
+		t.Fatal(err)
+	}
+	return calls, sent
+}
+
+func TestLoadtestHedgingCostsExtraCallsButNotMoreThanTheBudgetAllows(t *testing.T) {
+	// The provider is healthy, and about half of its answers take longer than slow_after: those are the ones a hedge
+	// duplicates. The retry budget (a tenth of the traffic) is what keeps the duplicates from becoming a storm.
+	healthy := `{"latency_ms":40,"jitter_ms":20,"chunk_delay_ms":5}`
+	_, plain, _ := runLoadtest(t, "-self", "-rate", "50", "-duration", "4s", "-fault", healthy, "-no-timeline", "-slow-after", "50ms")
+	if calls, sent := providerCalls(t, plain); calls != sent {
+		t.Fatalf("without hedging every request is one call: %d calls for %d requests", calls, sent)
+	}
+	_, hedged, _ := runLoadtest(t, "-self", "-rate", "50", "-duration", "4s", "-fault", healthy, "-no-timeline", "-slow-after", "50ms", "-hedge")
+	calls, sent := providerCalls(t, hedged)
+	if extra := calls - sent; extra <= 0 || extra > sent/5 {
+		t.Fatalf("%d calls for %d requests: expected some duplicates, but fewer than a fifth\n%s", calls, sent, hedged)
+	}
+}
+
+func TestLoadtestHedgingTakesTheTailOffAHangingProvider(t *testing.T) {
+	args := []string{"-self", "-rate", "40", "-duration", "6s", "-kill-at", "1s", "-restore-at", "5s", "-fault", `{"hang":true}`, "-no-timeline", "-slow-after", "200ms", "-hedge"}
+	code, out, errs := runLoadtest(t, args...)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errs)
+	}
+	down := phaseLine(t, out, "provider down")
+	// Without hedging the p99 of this phase is the 10 s timeout, because requests were already waiting when the
+	// breaker opened. With it, they are answered by the other provider after about slow_after.
+	if f := strings.Fields(down); len(f) < 7 || !strings.HasSuffix(f[6], "ms") {
+		t.Fatalf("the p99 of the outage should be milliseconds:\n%s", down)
+	}
+}
+
 func TestLoadtestReportsAnEventThatCouldNotRun(t *testing.T) {
 	// Nothing listens on the port, so the provider cannot be taken down; the gateway is not there either.
 	code, out, _ := runLoadtest(t, "-url", "http://127.0.0.1:1", "-kill", "http://127.0.0.1:1", "-rate", "10", "-duration", "1500ms", "-kill-at", "300ms", "-restore-at", "900ms", "-no-timeline")
@@ -138,7 +181,7 @@ func TestLoadtestRefusesNonsense(t *testing.T) {
 	for _, args := range [][]string{
 		{"-min-success", "1.5"}, {"-bucket", "0s"}, {"-fault", "{nope"}, {"-rate", "0"},
 		{"-kill", "http://127.0.0.1:1", "-duration", "10s", "-kill-at", "8s", "-restore-at", "4s"},
-		{"-no-such-flag"},
+		{"-hedge"}, {"-self", "-hedge"}, {"-no-such-flag"},
 	} {
 		start := time.Now()
 		if code, _, _ := runLoadtest(t, args...); code != 2 {

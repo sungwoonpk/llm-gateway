@@ -236,6 +236,7 @@ func TestChainsAreValidated(t *testing.T) {
 		"negative max tokens":      {strings.Replace(valid(), `"base_url"`, `"type": "anthropic", "default_max_tokens": -1, "base_url"`, 1), "default_max_tokens"},
 		"negative slow_after":      {strings.Replace(valid(), `"base_url"`, `"slow_after": "-1s", "base_url"`, 1), "positive"},
 		"slow_after past timeout":  {strings.Replace(valid(), `"base_url"`, `"request_timeout": "5s", "slow_after": "5s", "base_url"`, 1), "slow_after"},
+		"hedge without slow_after": {strings.Replace(valid(), `"base_url"`, `"hedge": true, "base_url"`, 1), "hedge needs slow_after"},
 		"slow_after past default":  {strings.Replace(valid(), `"base_url"`, `"slow_after": "2m", "base_url"`, 1), "slow_after"},
 		"old single-provider form": {strings.Replace(valid(), `"targets": [{"provider": "p1", "model": "m"}]`, `"provider": "p1", "model": "m"`, 1), "unknown field"},
 	}
@@ -260,6 +261,17 @@ func TestSlowAfterIsOptionalAndPerProvider(t *testing.T) {
 	c, err = Parse([]byte(strings.Replace(valid(), `"base_url"`, `"request_timeout": "10s", "slow_after": "2s", "base_url"`, 1)))
 	if err != nil || c.Providers[0].SlowAfter.Duration != 2*time.Second {
 		t.Fatalf("%v %v", err, c.Providers[0].SlowAfter)
+	}
+}
+
+func TestHedgeIsOffUnlessAsked(t *testing.T) {
+	c, err := Parse([]byte(strings.Replace(valid(), `"base_url"`, `"slow_after": "1s", "base_url"`, 1)))
+	if err != nil || c.Providers[0].Hedge {
+		t.Fatalf("%v hedge=%v", err, c.Providers[0].Hedge)
+	}
+	c, err = Parse([]byte(strings.Replace(valid(), `"base_url"`, `"slow_after": "1s", "hedge": true, "base_url"`, 1)))
+	if err != nil || !c.Providers[0].Hedge {
+		t.Fatalf("%v hedge=%v", err, c.Providers[0].Hedge)
 	}
 }
 

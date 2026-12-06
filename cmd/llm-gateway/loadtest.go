@@ -29,6 +29,7 @@ const (
 func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("loadtest", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var stack *selfStack
 	self := fs.Bool("self", false, "start two mock providers and a gateway in this process and test those")
 	url := fs.String("url", "http://127.0.0.1:8080", "base URL of the gateway (ignored with -self)")
 	key := fs.String("key", "", "API key to send (ignored with -self)")
@@ -42,6 +43,7 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	fault := fs.String("fault", defaultKillBody, "the faults to put on the provider while it is down, as JSON")
 	bucket := fs.Duration("bucket", time.Second, "width of one line of the timeline")
 	slowAfter := fs.Duration("slow-after", 0, "with -self: the slow_after of both providers, 0 for off (see docs/routing.md)")
+	hedge := fs.Bool("hedge", false, "with -self and -slow-after: also start the next provider when a call turns slow (see docs/routing.md)")
 	noTimeline := fs.Bool("no-timeline", false, "print only the phases")
 	minSuccess := fs.Float64("min-success", 0, "exit with status 1 when the success rate of the whole run or of any phase is below this, between 0 and 1")
 	if err := fs.Parse(args); err != nil {
@@ -65,6 +67,10 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if *restoreAt == 0 {
 		*restoreAt = *duration * 2 / 3
 	}
+	if *hedge && *slowAfter <= 0 {
+		fmt.Fprintln(stderr, "loadtest: -hedge needs -slow-after")
+		return 2
+	}
 	if *kill != "" && !(*killAt < *restoreAt && *restoreAt < *duration) {
 		fmt.Fprintln(stderr, "loadtest: need -kill-at before -restore-at before -duration")
 		return 2
@@ -74,10 +80,11 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	name := "the provider"
 	apiKey := *key
 	if *self {
-		stack, err := startSelf(ctx, selfOptions{
+		var err error
+		stack, err = startSelf(ctx, selfOptions{
 			OpenAI: mock.Faults{LatencyMs: 40, JitterMs: 20, ChunkDelayMs: 5},
 			Claude: mock.Faults{LatencyMs: 60, JitterMs: 20, ChunkDelayMs: 5},
-			Config: func(o, c string) string { return loadtestConfig(o, c, *slowAfter) },
+			Config: func(o, c string) string { return loadtestConfig(o, c, *slowAfter, *hedge) },
 		})
 		if err != nil {
 			fmt.Fprintln(stderr, "loadtest:", err)
@@ -125,6 +132,12 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if all.OK < all.Total {
 		fmt.Fprintf(stdout, "not answered: %v\n", all.ByStatus)
 	}
+	if stack != nil {
+		// What the providers received is what the gateway cost them: retries and hedges show up as calls beyond the
+		// requests sent.
+		o, c := stack.OpenAI.Stats().Requests, stack.Claude.Stats().Requests
+		fmt.Fprintf(stdout, "calls the providers received: mock-openai %d, mock-anthropic %d, %d in all for %d requests sent\n", o, c, o+c, all.Total)
+	}
 	if res.Saturated > 0 {
 		fmt.Fprintf(stdout, "the generator could not send %d requests (too many in flight): lower -rate\n", res.Saturated)
 	}
@@ -152,10 +165,10 @@ func loadtestCmd(ctx context.Context, args []string, stdout, stderr io.Writer) i
 
 // loadtestConfig is the gateway the load test starts for itself: two providers behind one alias, with a team whose
 // limits are far above the load, so the limiter is in the path without ever refusing.
-func loadtestConfig(openaiAddr, claudeAddr string, slowAfter time.Duration) string {
+func loadtestConfig(openaiAddr, claudeAddr string, slowAfter time.Duration, hedge bool) string {
 	slow := ""
 	if slowAfter > 0 {
-		slow = fmt.Sprintf(`, "slow_after": %q`, slowAfter.String())
+		slow = fmt.Sprintf(`, "slow_after": %q, "hedge": %t`, slowAfter.String(), hedge)
 	}
 	return fmt.Sprintf(`{
 		"routing": {"breaker_failures": 5, "breaker_open_for": "5s", "backoff_initial": "20ms", "backoff_max": "100ms"},

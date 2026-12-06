@@ -15,7 +15,7 @@
 - No alert rules and no recording rules: the dashboard is for looking, and nothing pages anyone. Traces are not sampled by anything smarter than a ratio (no keeping all failed requests).
 - The Anthropic adapter does not translate tool calls, JSON mode or several choices. Those requests are served by an OpenAI-protocol provider in the chain, or answered with a 400 when none can. See [anthropic-translation.md](anthropic-translation.md).
 - The circuit breaker counts failures in a row, not a rate over a window, and the retry budget is kept per process. The limits, by contrast, can be shared between instances through Redis.
-- A provider that hangs instead of failing costs the requests that are already waiting for it a whole `request_timeout`, even with `slow_after` set, which only stops later requests from joining them ([performance.md](performance.md#when-the-provider-hangs-instead-of-failing)). Starting the next provider in parallel when a call turns slow (hedging) would cut that, at the price of paying for two calls; it is not built.
+- A provider that hangs instead of failing costs the requests that are already waiting for it a whole `request_timeout` unless `hedge` is on ([performance.md](performance.md#when-the-provider-hangs-instead-of-failing)). Hedging goes to the next provider in the chain only, and its budget rule is a plain share of traffic: nothing adapts to how slow the provider usually is, so `slow_after` has to be picked by hand.
 - Keys and configuration are read once at start-up.
 - Plain HTTP only. Put a proxy in front for TLS.
 

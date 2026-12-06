@@ -47,6 +47,20 @@ Once `breaker_failures` calls have waited that long, the breaker opens and later
 
 The setting is per provider because only the operator knows what is slow for it. Too short and healthy answers open the breaker (a plain request counts the whole generation, so a long answer is slow by this measure); too long and it does little. The configuration refuses a value that is not shorter than `request_timeout`.
 
+## Hedging
+
+`slow_after` stops later requests from joining a pile of calls waiting on a hung provider, but the calls already waiting still wait for their own timeout. With `hedge: true` on the provider (it needs `slow_after`), a call that turns slow also starts a call to the next provider in the chain, at once and without cancelling the first. Whichever answers first is used, and the other call is cancelled. For a stream, "answers" means its first chunk, and a stream that the loser had managed to open anyway is closed.
+
+What it costs, and what limits that:
+
+- A hedge is a second call, which on a real provider is a second bill. It is paid for from the slow provider's retry budget (about one for every ten requests to it, see below), so a provider that is merely slow, and would have answered, gets duplicated for at most about a tenth of its traffic.
+- Once the slow calls have opened the provider's breaker, the provider is treated as down, and a hedge is then a failover that would have happened after the timeout anyway. It no longer needs the budget. Without that rule a pile of calls waiting on a hung provider would be rescued only as fast as the budget refills.
+- A hedge goes only to the next target in the chain, only if that is a different provider whose breaker lets it through, and counts against `max_total_attempts` like any other try.
+- The call that lost is not a failure of its provider: its breaker is not touched (the slow call was counted once when it turned slow). A half-open breaker whose test call was cancelled gets its test slot back.
+- In the log a hedged request reads `a:hedge_lost b:ok` (or `a:ok b:hedge_lost` when the slow call answered after all), and `X-Gateway-Attempts` counts both calls. The outcome `hedge_lost` is in `llm_gateway_upstream_attempts_total`.
+
+Hedging does not help against a provider that is slow for everyone, because the next one is probably not faster, and it makes no sense for requests whose answer takes long by nature: set `slow_after` above what is normal. The measurements are in [performance.md](performance.md#with-hedging).
+
 ## Retry budget
 
 One per provider. Every request that reaches the provider earns `retry_budget_ratio` of a retry (default 0.1, so one retry per ten requests), saved up to `retry_budget_max` (default 10). A retry on the same provider spends one. When the budget is empty the retry is skipped (`retry_budget_exhausted`) and the router moves on.

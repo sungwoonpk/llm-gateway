@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +54,18 @@ func (ts *timers) waitFor(t *testing.T, n int) {
 	}
 }
 
+// eventually waits for something the router does in its own goroutine after a timer fired.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 2000; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("never happened: %s", what)
+}
+
 // fire runs the callbacks of every timer that has not been stopped.
 func (ts *timers) fire() {
 	ts.mu.Lock()
@@ -71,9 +84,10 @@ func (ts *timers) fire() {
 
 // hanging is a provider whose calls wait until the test lets them end with the error (or success, when nil) it sends.
 type hanging struct {
-	name    string
-	release chan error
-	started chan struct{}
+	name      string
+	release   chan error
+	started   chan struct{}
+	cancelled atomic.Int32 // calls that ended because their context was cancelled
 }
 
 func newHanging(name string) *hanging {
@@ -90,6 +104,7 @@ func (h *hanging) Chat(ctx context.Context, _ *chat.Request, _ string) (*chat.Re
 		}
 		return &chat.Response{Body: []byte(`{"from":"` + h.name + `"}`)}, nil
 	case <-ctx.Done():
+		h.cancelled.Add(1)
 		return nil, ctx.Err()
 	}
 }
@@ -152,9 +167,11 @@ func TestASlowCallIsCountedOnceAndNotCancelled(t *testing.T) {
 	}
 
 	g.ts.fire()
+	eventually(t, "the slow call is counted", func() bool { return g.failures("a") == 1 })
 	if g.failures("a") != 1 || g.breaker("a") != Closed {
 		t.Fatalf("one slow call is one failure: %d failures, %v", g.failures("a"), g.breaker("a"))
 	}
+	eventually(t, "the observer is told", func() bool { return strings.Contains(g.obs.log(), "slow a") })
 	if !strings.Contains(g.obs.log(), "slow a") {
 		t.Fatalf("the observer was not told: %s", g.obs.log())
 	}
@@ -183,6 +200,7 @@ func TestEnoughSlowCallsOpenTheBreakerWhileTheyAreStillWaiting(t *testing.T) {
 	}
 	g.ts.waitFor(t, 3)
 	g.ts.fire()
+	eventually(t, "the breaker opens", func() bool { return g.breaker("a") == Open })
 	if g.breaker("a") != Open {
 		t.Fatalf("three calls have waited too long and the breaker is %v", g.breaker("a"))
 	}
@@ -233,9 +251,7 @@ func TestASlowCallThatThenAnswersClearsTheCount(t *testing.T) {
 	done := g.chatAsync(slowTargets(time.Second, a))
 	g.ts.waitFor(t, 1)
 	g.ts.fire()
-	if g.failures("a") != 1 {
-		t.Fatalf("%d failures", g.failures("a"))
-	}
+	eventually(t, "the slow call is counted", func() bool { return g.failures("a") == 1 })
 	a.release <- nil
 	if out := <-done; out.err != nil || out.res.Provider != "a" {
 		t.Fatalf("a slow answer is still an answer: %v %q", out.err, out.res.Provider)
@@ -257,6 +273,7 @@ func TestASlowTestCallReopensAHalfOpenBreakerAtOnce(t *testing.T) {
 		t.Fatalf("%v, want the test call to be under way", g.breaker("a"))
 	}
 	g.ts.fire()
+	eventually(t, "the breaker reopens", func() bool { return g.breaker("a") == Open })
 	if g.breaker("a") != Open {
 		t.Fatalf("a test call that hangs must reopen the breaker without waiting for its timeout: %v", g.breaker("a"))
 	}

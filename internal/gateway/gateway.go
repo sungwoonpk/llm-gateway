@@ -70,9 +70,9 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 		// Replaced by SetLimiter when the counters are shared through Redis.
 		limiter: limiter.New(limiter.Options{Log: log}),
 	}
-	slowAfter := map[string]time.Duration{}
+	slowAfter, hedge := map[string]time.Duration{}, map[string]bool{}
 	for _, p := range cfg.Providers {
-		slowAfter[p.Name] = p.SlowAfter.Duration
+		slowAfter[p.Name], hedge[p.Name] = p.SlowAfter.Duration, p.Hedge
 	}
 	for _, m := range cfg.Models {
 		rt := route{alias: m.Alias}
@@ -81,7 +81,7 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 			if !ok {
 				return nil, fmt.Errorf("model %q uses provider %q, which was not built", m.Alias, t.Provider)
 			}
-			rt.targets = append(rt.targets, router.Target{Provider: p, Name: t.Provider, Model: t.Model, SlowAfter: slowAfter[t.Provider]})
+			rt.targets = append(rt.targets, router.Target{Provider: p, Name: t.Provider, Model: t.Model, SlowAfter: slowAfter[t.Provider], Hedge: hedge[t.Provider]})
 			if t.Price != nil {
 				g.prices[priceKey{t.Provider, t.Model}] = *t.Price
 			}
