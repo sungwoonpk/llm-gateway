@@ -165,7 +165,7 @@ func TestAnthropicToolRequestsItCannotExpressAreRefused(t *testing.T) {
 		"arguments that are not an object":  history(`{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"[1]"}}]}`, result),
 		"arguments that are null":           history(`{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"null"}}]}`, result),
 		"a call with no id":                 history(`{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"get_weather","arguments":"{}"}}]}`, result),
-		"a call id with a dot":              history(`{"role":"assistant","tool_calls":[{"id":"call.1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}`, `{"role":"tool","tool_call_id":"call.1","content":"ok"}`),
+		"a call id with a dot":              history(`{"role":"assistant","tool_calls":[{"id":"call.1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}`, `{"role":"user","content":"x"}`),
 		"a result id with a space":          history(call, `{"role":"tool","tool_call_id":"c 1","content":"ok"}`),
 		"a call with no type":               history(`{"role":"assistant","tool_calls":[{"id":"c1","function":{"name":"get_weather","arguments":"{}"}}]}`, result),
 		"a call with a bad name":            history(`{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"a b","arguments":"{}"}}]}`, result),
