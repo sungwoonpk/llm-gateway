@@ -16,6 +16,20 @@ One JSON file, passed with `llm-gateway serve -config FILE`. Unknown fields are 
 
 Durations are strings such as `"250ms"` or `"2m"`.
 
+## Changing the file while the gateway runs
+
+Send the process SIGHUP (`kill -HUP <pid>`) and it reads the file again. What a reload can change is the **teams** (their keys, limits and model lists) and the **models** (their chains and prices). Everything else is read when the process starts, because something was built from it: a listening socket, provider clients, the circuit breakers, the connection to Redis, the exporters. These need a restart: `listen`, `max_body_bytes`, `shutdown_timeout`, `routing`, `limiter`, `observability` and `providers`. An API key read from the environment (`api_key_env`) is read at start-up too.
+
+A reload is all or nothing:
+
+- A file that cannot be read or is not valid is refused with its errors in the log, and the gateway goes on with the configuration it has.
+- A file that differs from the running configuration in a setting that needs a restart is refused whole, even if it also changes teams. The log names the settings (`needs_restart`) so that nothing is half applied and nothing is silently ignored.
+- Otherwise the new teams and models replace the old ones in one step, and the log lists what changed (`team "b" added with 1 keys`, `model "smart" changed (its chain or its prices)`). It names teams, keys and models and never prints a key or its hash.
+
+A request that is already running finishes under the configuration it started with, including its price when its cost is counted. The next request uses the new one. Counters are not reset: a team's minute and budget, the usage totals and the circuit breakers all carry on, so a reload does not hand a team a fresh bucket, a lower limit caps what the bucket can hold from then on, and a key that is removed stops working for new requests but its totals stay in the ledger.
+
+Every attempt is counted by `llm_gateway_config_reloads_total{result}` (`ok`, `invalid`, `needs_restart` or `failed`). The decision and what it costs are [decision 0018](decisions/0018-reload-teams-and-models-on-sighup.md). There is no SIGHUP on Windows, so there the file is read at start-up only. A terminal that closes also sends SIGHUP, which used to end the process and now reloads the file: run the gateway under a service manager or `nohup`, as before.
+
 ## routing
 
 | Field | Default | Meaning |
@@ -99,6 +113,6 @@ The first target answers while it is healthy. The others are fallbacks.
 | `keys` | At least one: `{"id": "...", "sha256": "...", "limits": {...}}`. The id is unique within the team. `limits` is optional and has the same fields as a team's: the key's own requests, tokens and budget, counted separately and on top of the team's. See [limits.md](limits.md#limits-on-a-single-key). |
 | `limits` | Optional: `requests_per_minute`, `tokens_per_minute`, `budget_usd` and `budget_period` (`day`, the default, or `month`). Zero or missing means no limit of that kind. See [limits.md](limits.md). |
 
-Only the SHA-256 of a key is stored, as 64 lower-case hex characters. `llm-gateway keygen -id NAME` makes a key and prints that line; give the team the key and paste the line here. A hash that appears twice is refused, and so is a key id that appears twice in one team. The configuration is read once at start-up: change it, restart.
+Only the SHA-256 of a key is stored, as 64 lower-case hex characters. `llm-gateway keygen -id NAME` makes a key and prints that line; give the team the key and paste the line here. A hash that appears twice is refused, and so is a key id that appears twice in one team. Adding, removing or changing a key or a team does not need a restart, see [above](#changing-the-file-while-the-gateway-runs).
 
 A model that does not exist and a model the team may not use get the same 404, so one team's key cannot be used to find out which models exist.

@@ -24,6 +24,7 @@ The gateway serves Prometheus metrics at `GET /metrics` on a separate listener (
 | `upstream_attempts_total{provider,outcome}`, `upstream_attempt_duration_seconds{provider}` | Every try, retries and skipped providers included |
 | `circuit_breaker_state{provider}`, `circuit_breaker_transitions_total{provider,to}` | Breakers |
 | `limited_total{team,key,reason}`, `limiter_degraded` | Limits and the state of the limit store |
+| `config_reloads_total{result}` | Attempts to reload the configuration, by how they ended: `ok`, `invalid`, `needs_restart`, `failed`. The label is a fixed list |
 | `inflight_requests` | Load |
 
 A test checks that every query of the provisioned dashboard uses a metric and labels that exist, and that every metric has a panel.
