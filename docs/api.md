@@ -46,7 +46,7 @@ Every error has the OpenAI shape: `{"error": {"message": "...", "type": "...", "
 | 429 | `budget_exceeded` | The key's or the team's budget has no room for this request's worst case; the message says which, and when the period ends. `type` is `insufficient_quota`. |
 | 503 | `usage_unavailable` | `GET /v1/usage` could not read the totals, because the store they are in cannot be reached. Requests are not affected. |
 | 503 | `rate_limiter_unavailable` | The limit store is down and the gateway is set to `deny`, see [limits.md](limits.md#when-redis-is-down). |
-| 400 | `unsupported_by_provider` | No provider in the chain can express the request, for example tools sent to a chain of Anthropic providers. |
+| 400 | `unsupported_by_provider` | No provider in the chain can express the request, for example JSON mode (`response_format`) sent to a chain of Anthropic providers. |
 | 429 | `upstream_rate_limited` | The provider is rate limiting the gateway. `Retry-After` is passed on. |
 | 4xx | `upstream_rejected_request` | The provider rejected the request itself. |
 | 502 | `upstream_error` | The provider answered 5xx. |

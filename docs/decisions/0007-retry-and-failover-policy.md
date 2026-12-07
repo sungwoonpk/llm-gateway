@@ -8,7 +8,7 @@ The router sorts every failure into one of three actions: retry on the same prov
 - A failure that will not pass by asking again (401, 403, 404, a timeout) moves to the next provider at once. A timeout has already cost a whole timeout, and asking again would double it.
 - A rate-limited answer (429) moves on at once when there is another provider, since waiting helps only the provider. With no other provider a short `Retry-After` is honoured and a long one is not.
 - A 4xx that says the request is wrong (400, 413, 422) goes back to the client unchanged. Another provider would say the same, and hiding it behind a fallback would only make the failure slower.
-- A request that a provider cannot express (for example tools sent to the Anthropic adapter) moves on without blaming the provider.
+- A request that a provider cannot express (for example JSON mode sent to the Anthropic adapter) moves on without blaming the provider.
 - The wait before a retry is full jitter: a random time up to a ceiling that doubles, capped. A `Retry-After` longer than the cap means move on.
 - A request makes at most `max_total_attempts` calls across the whole chain, so the time to fail is bounded.
 

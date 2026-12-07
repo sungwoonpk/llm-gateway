@@ -13,7 +13,7 @@ The adapter translates text, system prompts, images, sampling parameters and sto
 
 ## Costs
 
-- Tool calls, the main feature of agents, are not translated yet. A chain that ends in an Anthropic provider is a fallback for plain chat, not for tool use. That is a real gap, written down in the translation page, not hidden.
+- Tool calls, the main feature of agents, were not translated at first: a chain that ended in an Anthropic provider was a fallback for plain chat, not for tool use. That gap was closed later, see [decision 0019](0019-tool-calls-through-the-anthropic-adapter.md).
 - Clamping a temperature above 1 to 1 changes the sampling a little. OpenAI allows up to 2 and Anthropic up to 1, and refusing the request would fail clients that did nothing wrong.
 - **Not verified against the real API.** Only the mock has been used, which is strict where the real API is strict.
 
@@ -21,4 +21,4 @@ The adapter translates text, system prompts, images, sampling parameters and sto
 
 - Pass unknown fields through: Anthropic would answer 400 for any extension field.
 - Drop everything that does not fit, tools included: simple, and wrong in the way that is hardest to notice.
-- Translate tools now: the right next step for agent traffic, and a milestone of its own.
+- Translate tools now: the right next step for agent traffic, and a milestone of its own (done in decision 0019).
