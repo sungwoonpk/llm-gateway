@@ -56,7 +56,7 @@ Time is injected, so refills are tested without waiting: the Redis store takes a
 
 ## Tool call tests
 
-- `internal/mock`: both endpoints call a tool with arguments that fit its schema, honour `tool_choice`, answer a result in words, stream the arguments in pieces and cut a stream; the Anthropic endpoint refuses every malformed tool conversation in a table, each case checked to be refused for its own reason by removing the rule.
+- `internal/mock`: both endpoints call a tool with arguments that fit its schema, honour `tool_choice`, answer a result in words, stream the arguments in pieces and cut a stream; the Anthropic endpoint refuses every malformed tool conversation in a table, the main rules were removed one at a time to see that a test fails for each.
 - `internal/provider`: the translated body is compared as JSON for tools, every `tool_choice` with and without `parallel_tool_calls`, and a conversation with parallel calls, results, a follow-up user message and a call with no arguments; a table of requests that must be refused without reaching the provider; answers with a call only, text and two calls, and no calls; streams with two calls whose blocks are not numbered like the calls, an empty piece, a call that never gets input, and input for a block that never started; and a round trip through the strict mock.
 - `internal/gateway`: a tool conversation fails over from an OpenAI provider to an Anthropic one and goes on with the result, plain and streamed, and tools are counted in the prompt estimate.
 
