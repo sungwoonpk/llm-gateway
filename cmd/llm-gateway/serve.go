@@ -85,6 +85,14 @@ func serveCmd(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintln(stderr, "serve:", err)
 		return 1
 	}
+	// SIGHUP makes the gateway read the configuration file again. The reload loop is done before serve returns, so that
+	// it cannot log after "stopped".
+	rctx, stopReload := context.WithCancel(ctx)
+	reloads := make(chan struct{}, 1)
+	stopSignal := reloadSignal(reloads)
+	reloadDone := make(chan struct{})
+	go func() { defer close(reloadDone); reloadOnRequest(rctx, reloads, *path, gw, log) }()
+	defer func() { stopSignal(); stopReload(); <-reloadDone }()
 	log.Info("listening", "addr", ln.Addr().String(), "providers", len(cfg.Providers), "models", len(cfg.Models), "teams", len(cfg.Teams), "limiter", limiterMode(cfg))
 	if err := httpserve.Serve(ctx, ln, gw, cfg.ShutdownTimeout.Duration); err != nil {
 		log.Error("stopped with an error", "error", err.Error())

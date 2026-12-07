@@ -95,6 +95,14 @@ func writeConfig(t *testing.T, upstream string) string {
 // writeConfigWith lets a test add to the configuration before it is written.
 func writeConfigWith(t *testing.T, upstream string, edit func(cfg map[string]any)) string {
 	t.Helper()
+	path := filepath.Join(t.TempDir(), "gateway.json")
+	rewriteConfig(t, path, upstream, edit)
+	return path
+}
+
+// rewriteConfig writes the configuration of writeConfigWith to a file that may already exist, as an operator edits one.
+func rewriteConfig(t *testing.T, path, upstream string, edit func(cfg map[string]any)) {
+	t.Helper()
 	cfg := map[string]any{
 		"listen":    "127.0.0.1:0",
 		"providers": []any{map[string]any{"name": "up", "base_url": upstream + "/v1", "api_key_env": "UP_KEY", "request_timeout": "5s", "stream_idle_timeout": "5s"}},
@@ -105,11 +113,9 @@ func writeConfigWith(t *testing.T, upstream string, edit func(cfg map[string]any
 		edit(cfg)
 	}
 	b, _ := json.Marshal(cfg)
-	path := filepath.Join(t.TempDir(), "gateway.json")
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return path
 }
 
 var listening = regexp.MustCompile(`"msg":"listening","addr":"([^"]+)"`)
@@ -895,4 +901,25 @@ func TestARecordIsNotWrittenToRedisOnTheRequestPath(t *testing.T) {
 	if keys := mr.Keys(); len(keys) != 1 {
 		t.Fatalf("a flush should write it: %v", keys)
 	}
+}
+
+func writeFile(path, content string) error { return os.WriteFile(path, []byte(content), 0o600) }
+
+func chatWithKey(t *testing.T, addr, key string) int {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/chat/completions", strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func (s *syncBuffer) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b.Reset()
 }
