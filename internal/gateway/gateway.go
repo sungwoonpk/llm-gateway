@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -108,6 +109,7 @@ func buildSnapshot(cfg *config.Config, providers map[string]chat.Provider) (*sna
 // Gateway is an http.Handler.
 type Gateway struct {
 	snap      atomic.Pointer[snapshot]
+	reloadMu  sync.Mutex // one reload at a time
 	providers map[string]chat.Provider
 	router    *router.Router
 	log       *slog.Logger
@@ -170,6 +172,37 @@ func policyOf(r config.Routing) router.Policy {
 		p.RetryBudget.Ratio = *r.RetryBudgetRatio
 	}
 	return p
+}
+
+// RestartError is what Reload returns for a configuration that differs from the running one in settings that are only
+// read at start-up.
+type RestartError struct{ Sections []string }
+
+func (e *RestartError) Error() string {
+	return "these settings differ from the running configuration and need a restart to change: " + strings.Join(e.Sections, ", ") +
+		"; the configuration in use has not changed"
+}
+
+// Reload replaces the teams and the models of a running gateway with those of next, all at once or not at all, and
+// returns what changed, one line each. Requests that are already running finish under the configuration they started
+// with. Counters (limits, usage, circuit breakers, retry budgets) are not touched: they are kept by team, key and
+// provider, and a team or key that is still there keeps what it has used.
+//
+// Everything else in the configuration is read once at start-up and holds resources made from it. If next differs from
+// the running configuration in any of those settings, Reload returns a *RestartError and changes nothing.
+func (g *Gateway) Reload(next *config.Config) ([]string, error) {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	cur := g.snap.Load().cfg
+	if sections := cur.RestartSections(next); len(sections) > 0 {
+		return nil, &RestartError{Sections: sections}
+	}
+	snap, err := buildSnapshot(next, g.providers)
+	if err != nil {
+		return nil, err
+	}
+	g.snap.Store(snap)
+	return cur.Changes(next), nil
 }
 
 // Router exposes the router, so that a caller such as the demo can look at the state of the circuit breakers.
