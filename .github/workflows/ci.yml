@@ -201,6 +201,41 @@ jobs:
           grep -q '"object":"chat.completion.chunk"' stream.txt
           tail -2 stream.txt | grep -q '\[DONE\]'
 
+          # A team is added to the file and the running gateway is told to read it again with SIGHUP. Then the file is
+          # broken, and the gateway keeps what it has.
+          ./llm-gateway keygen -id late > keygen2.txt
+          key2=$(grep -o 'lgw-[0-9a-f]*' keygen2.txt | head -1)
+          hash2=$(grep -o '"sha256": "[0-9a-f]*"' keygen2.txt | grep -o '[0-9a-f]\{64\}')
+          ask2() {
+            curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/chat/completions \
+              -H "Authorization: Bearer $key2" -H 'Content-Type: application/json' \
+              -d '{"model":"smart","messages":[{"role":"user","content":"hello from the new team"}]}'
+          }
+          [ "$(ask2)" = "401" ]
+          python3 - "$hash2" <<'PY'
+          import json, sys
+          cfg = json.load(open("gateway.json"))
+          cfg["teams"].append({"name": "late", "keys": [{"id": "late", "sha256": sys.argv[1]}]})
+          json.dump(cfg, open("gateway.json", "w"))
+          PY
+          kill -HUP $gw_pid
+          for i in $(seq 1 50); do
+            [ "$(ask2)" = "200" ] && break
+            sleep 0.2
+          done
+          [ "$(ask2)" = "200" ]
+          grep -q '"msg":"configuration reloaded"' gateway.log
+          [ "$(ask)" = "200" ]
+          echo '{"teams": [' > gateway.json
+          kill -HUP $gw_pid
+          for i in $(seq 1 50); do
+            grep -q 'the file cannot be used, nothing has changed' gateway.log && break
+            sleep 0.2
+          done
+          grep -q 'the file cannot be used, nothing has changed' gateway.log
+          [ "$(ask2)" = "200" ]
+          [ "$(ask)" = "200" ]
+
           kill -TERM $gw_pid
           wait $gw_pid
           echo "gateway exit code: $?"
