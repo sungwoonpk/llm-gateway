@@ -16,6 +16,7 @@ Usage:
   llm-gateway serve  -config FILE [-log-level info]   run the gateway
   llm-gateway mock   [-addr ADDR] [-name NAME] ...     run a mock provider that can be made to fail
   llm-gateway keygen [-id NAME]                        make an API key and the hash to put in the config
+  llm-gateway usage  [-addr ADDR] [-by key|team|model|day]  who used how much, from a running gateway's metrics listener
   llm-gateway demo                                     start a mock provider and a gateway, send a few requests
   llm-gateway bench                                    measure what the gateway adds to a request (p50, p90, p99)
   llm-gateway loadtest [-self] [-url URL] [-kill URL]  send load, take a provider down and up, show the success rate
@@ -44,6 +45,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return mockCmd(ctx, rest, getenv, stderr)
 	case "keygen":
 		return keygenCmd(rest, stdout, stderr)
+	case "usage":
+		return usageCmd(ctx, rest, stdout, stderr)
 	case "demo":
 		return demoCmd(ctx, rest, stdout, stderr)
 	case "loadtest":
