@@ -16,7 +16,12 @@ import (
 // input_schema}, the model answers with a tool_use block whose input is an object, and the result goes in a
 // tool_result block at the start of the next user message. docs/anthropic-translation.md has the whole table.
 
-var toolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var (
+	toolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	// toolID is what Anthropic accepts as the id of a call. OpenAI's own ids (call_ and letters and digits) fit, so a
+	// conversation that started with an OpenAI provider can go on with this one.
+	toolID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+)
 
 // addTools reads tools, tool_choice and parallel_tool_calls into out. Offering no tools, and a tool_choice of "none"
 // beside none, are what some clients send on every request and ask for nothing.
@@ -119,7 +124,7 @@ func toolUses(provider string, raw json.RawMessage) ([]anthropicBlock, error) {
 	}
 	var out []anthropicBlock
 	for _, c := range calls {
-		if c.Type != "function" || c.ID == "" || !toolName.MatchString(c.Function.Name) {
+		if c.Type != "function" || !toolID.MatchString(c.ID) || !toolName.MatchString(c.Function.Name) {
 			return nil, no("a tool call with no id, no valid name, or a type other than function")
 		}
 		input := json.RawMessage(`{}`)
@@ -139,8 +144,8 @@ func toolUses(provider string, raw json.RawMessage) ([]anthropicBlock, error) {
 // text parts.
 func toolResult(provider, callID string, raw json.RawMessage) (anthropicBlock, error) {
 	no := func(feature string) error { return &chat.UnsupportedError{Provider: provider, Feature: feature} }
-	if callID == "" {
-		return anthropicBlock{}, no("a tool message with no tool_call_id")
+	if !toolID.MatchString(callID) {
+		return anthropicBlock{}, no("a tool message whose tool_call_id is missing or has characters Anthropic does not accept in an id")
 	}
 	blocks, err := contentBlocks(provider, raw)
 	if err != nil {
