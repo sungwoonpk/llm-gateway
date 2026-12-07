@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sungwoonpk/llm-gateway/internal/config"
+	"github.com/sungwoonpk/llm-gateway/internal/metrics"
 	"github.com/sungwoonpk/llm-gateway/internal/mock"
 )
 
@@ -404,4 +405,41 @@ func TestARequestStillBeingReadWhenAReloadHappensKeepsTheConfigurationItStartedW
 			t.Fatalf("the next request meets the new budget: %d", resp.StatusCode)
 		}
 	})
+}
+
+func TestEveryReloadIsCountedByHowItEnded(t *testing.T) {
+	m := metrics.New()
+	g := newLimitedTeams(t, smartOnly(), teamsJSON(`null`), nil, mock.Faults{}, nil, func(gw *Gateway) { gw.SetTelemetry(m, nil) })
+
+	g.mustReload(smartOnly(), teamsJSON(`null`, teamJSON("team-c", keyC))) // ok
+	g.mustReload(smartOnly(), teamsJSON(`null`))                           // ok again
+
+	restart := limitedConfig(t, smartOnly(), teamsJSON(`null`))
+	restart.Listen = "127.0.0.1:9999"
+	if _, err := g.gateway.Reload(restart); err == nil {
+		t.Fatal("a changed listen address should need a restart")
+	}
+
+	broken := limitedConfig(t, smartOnly(), teamsJSON(`null`))
+	broken.Models[0].Targets[0].Provider = "nowhere" // Parse would have refused it; Reload must not trust that
+	if _, err := g.gateway.Reload(broken); err == nil {
+		t.Fatal("a model with no provider should not load")
+	}
+
+	g.gateway.RejectReload()
+
+	page := scrape(t, m)
+	for _, want := range []string{
+		`llm_gateway_config_reloads_total{result="ok"} 2`,
+		`llm_gateway_config_reloads_total{result="needs_restart"} 1`,
+		`llm_gateway_config_reloads_total{result="failed"} 1`,
+		`llm_gateway_config_reloads_total{result="invalid"} 1`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("missing %s in:\n%s", want, page)
+		}
+	}
+	if resp := g.chat(keyA, ask); resp.StatusCode != 200 {
+		t.Fatalf("a failed reload left the gateway unable to serve: %d", resp.StatusCode)
+	}
 }

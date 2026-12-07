@@ -195,15 +195,21 @@ func (g *Gateway) Reload(next *config.Config) ([]string, error) {
 	defer g.reloadMu.Unlock()
 	cur := g.snap.Load().cfg
 	if sections := cur.RestartSections(next); len(sections) > 0 {
+		g.tel.reloaded("needs_restart")
 		return nil, &RestartError{Sections: sections}
 	}
 	snap, err := buildSnapshot(next, g.providers)
 	if err != nil {
+		g.tel.reloaded("failed")
 		return nil, err
 	}
 	g.snap.Store(snap)
+	g.tel.reloaded("ok")
 	return cur.Changes(next), nil
 }
+
+// RejectReload counts a reload that never reached the gateway because the file could not be read or is not valid.
+func (g *Gateway) RejectReload() { g.tel.reloaded("invalid") }
 
 // Router exposes the router, so that a caller such as the demo can look at the state of the circuit breakers.
 func (g *Gateway) Router() *router.Router { return g.router }
