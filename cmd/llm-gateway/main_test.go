@@ -816,8 +816,10 @@ func TestTheLastTotalsAreWrittenWhenTheGatewayStops(t *testing.T) {
 	if found == "" {
 		t.Fatalf("no usage was written before the gateway stopped; keys: %v", mr.Keys())
 	}
-	if got := mr.HGet(found, "requests:k"); got != "4" {
-		t.Fatalf("%s requests:k = %q, want 4", found, got)
+	// The field is the counter, the length of the model alias, the alias and the key id (see internal/usage/redis.go).
+	if got := mr.HGet(found, "requests:5:smart:k"); got != "4" {
+		fields, _ := mr.HKeys(found)
+		t.Fatalf("%s requests:5:smart:k = %q, want 4; fields: %v", found, got, fields)
 	}
 }
 
