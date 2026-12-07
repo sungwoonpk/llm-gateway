@@ -11,8 +11,13 @@ import (
 )
 
 // Redis is a Store shared by every gateway instance that uses the same Redis, so that a report from any of them covers
-// all of them. A day of a team is one hash, "<prefix>:{<team>}:usage:<day>", whose fields are "<counter>:<key id>" and
-// whose values only ever go up (HINCRBY). The hash expires after Retention days, so nothing needs cleaning up.
+// all of them. A day of a team is one hash, "<prefix>:{<team>}:usage:<day>:by-model", whose fields are
+// "<counter>:<length of the model>:<model>:<key id>" and whose values only ever go up (HINCRBY). The hash expires after
+// Retention days, so nothing needs cleaning up.
+//
+// Both the model alias and the key id are free text (an Ollama model is called "llama3:8b"), so the model is written
+// with its length and the key id is whatever follows it. Totals written by a version that did not keep the model are in
+// a hash without the ":by-model" ending, which is not read: they are left to expire.
 type Redis struct {
 	client *redis.Client
 	prefix string
@@ -48,10 +53,30 @@ func NewRedis(o RedisOptions) *Redis {
 // Close releases the connections.
 func (r *Redis) Close() error { return r.client.Close() }
 
-func (r *Redis) hash(team, day string) string { return r.prefix + ":{" + team + "}:usage:" + day }
+func (r *Redis) hash(team, day string) string {
+	return r.prefix + ":{" + team + "}:usage:" + day + ":by-model"
+}
 
-// The counters, in the order they are written. A key id is free text, so it comes after the counter name and the
-// first colon is the separator: no counter name contains one.
+// field is the name of one counter of one slot in the day's hash.
+func field(counter string, s Slot) string {
+	return counter + ":" + strconv.Itoa(len(s.Model)) + ":" + s.Model + ":" + s.Key
+}
+
+// unfield is field the other way round. It reports false for a name that is not one of ours.
+func unfield(f string) (counter, model, key string, ok bool) {
+	counter, rest, found := strings.Cut(f, ":")
+	if !found {
+		return "", "", "", false
+	}
+	size, rest, found := strings.Cut(rest, ":")
+	n, err := strconv.Atoi(size)
+	if !found || err != nil || n < 0 || len(rest) < n+1 || rest[n] != ':' {
+		return "", "", "", false
+	}
+	return counter, rest[:n], rest[n+1:], true
+}
+
+// The counters, in the order they are written. No counter name contains a colon, so the first one ends the name.
 var counters = []struct {
 	name string
 	get  func(*Counts) *int64
@@ -78,7 +103,7 @@ func (r *Redis) Add(ctx context.Context, s Slot, c Counts) error {
 	_, err = r.client.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		for _, ct := range counters {
 			if n := *ct.get(&c); n != 0 {
-				p.HIncrBy(ctx, key, ct.name+":"+s.Key, n)
+				p.HIncrBy(ctx, key, field(ct.name, s), n)
 			}
 		}
 		p.ExpireAt(ctx, key, day.AddDate(0, 0, Retention+1))
@@ -112,20 +137,21 @@ func (r *Redis) Read(ctx context.Context, teams []string, from, to string) ([]Ro
 	}
 	var rows []Row
 	for _, a := range asks {
-		byKey := map[string]*Counts{}
-		for field, v := range a.cmd.Val() {
-			name, key, ok := strings.Cut(field, ":")
+		type who struct{ key, model string }
+		byKey := map[who]*Counts{}
+		for f, v := range a.cmd.Val() {
+			name, model, key, ok := unfield(f)
 			if !ok {
 				continue
 			}
 			n, err := strconv.ParseInt(v, 10, 64)
 			if err != nil {
-				return nil, fmt.Errorf("usage: %s of key %q on %s is %q, not a number", name, key, a.day, v)
+				return nil, fmt.Errorf("usage: %s of key %q and model %q on %s is %q, not a number", name, key, model, a.day, v)
 			}
-			c := byKey[key]
+			c := byKey[who{key, model}]
 			if c == nil {
 				c = &Counts{}
-				byKey[key] = c
+				byKey[who{key, model}] = c
 			}
 			for _, ct := range counters {
 				if ct.name == name {
@@ -133,9 +159,9 @@ func (r *Redis) Read(ctx context.Context, teams []string, from, to string) ([]Ro
 				}
 			}
 		}
-		for key, c := range byKey {
+		for w, c := range byKey {
 			if !c.IsZero() {
-				rows = append(rows, Row{Slot: Slot{Team: a.team, Key: key, Day: a.day}, Counts: *c})
+				rows = append(rows, Row{Slot: Slot{Team: a.team, Key: w.key, Model: w.model, Day: a.day}, Counts: *c})
 			}
 		}
 	}

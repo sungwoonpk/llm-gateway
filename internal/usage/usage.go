@@ -71,13 +71,18 @@ func (c Counts) MarshalJSON() ([]byte, error) {
 // Entry is one finished request. Counts says what to add.
 type Entry struct {
 	Team, Key string
-	At        time.Time
+	// Model is the model alias the request resolved to, or empty when it never did (a malformed request, an unknown
+	// model). It must be one the configuration defines, never what a client wrote, so that the number of slots is
+	// bounded by the configuration and not by a caller.
+	Model string
+	At    time.Time
 	Counts
 }
 
-// Slot is what a total is kept for: one key of one team on one day.
+// Slot is what a total is kept for: one key of one team, for one model alias, on one day.
 type Slot struct {
 	Team, Key string
+	Model     string // empty for a request that did not resolve to a model
 	Day       string // DayFormat
 }
 
@@ -133,7 +138,7 @@ func (l *Ledger) Record(e Entry) {
 	if e.Counts.IsZero() {
 		return
 	}
-	s := Slot{Team: e.Team, Key: e.Key, Day: e.At.UTC().Format(DayFormat)}
+	s := Slot{Team: e.Team, Key: e.Key, Model: e.Model, Day: e.At.UTC().Format(DayFormat)}
 	l.mu.Lock()
 	l.pending[s] = l.pending[s].Add(e.Counts)
 	l.mu.Unlock()
@@ -232,7 +237,7 @@ func (l *Ledger) Report(ctx context.Context, q Query) ([]Row, error) {
 	return rows, nil
 }
 
-// less orders slots by day, then team, then key.
+// less orders slots by day, then team, then key, then model.
 func less(a, b Slot) bool {
 	if a.Day != b.Day {
 		return a.Day < b.Day
@@ -240,5 +245,8 @@ func less(a, b Slot) bool {
 	if a.Team != b.Team {
 		return a.Team < b.Team
 	}
-	return a.Key < b.Key
+	if a.Key != b.Key {
+		return a.Key < b.Key
+	}
+	return a.Model < b.Model
 }
