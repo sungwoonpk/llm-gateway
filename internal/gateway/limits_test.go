@@ -46,21 +46,27 @@ func newLimitedModels(t *testing.T, models, teamLimits string, lm *limiter.Limit
 	return newLimitedTeams(t, models, teams, lm, faults, clock, setup...)
 }
 
+// limitedConfig is the configuration of these gateways: one provider, and the models and teams as given.
+func limitedConfig(t *testing.T, models, teams string) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+		"providers": [{"name": "mock1", "base_url": "http://127.0.0.1:1"}],
+		"models": %s,
+		"teams": %s
+	}`, models, teams)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
 // newLimitedTeams is newLimitedModels with the teams written out, for a test that needs keys with limits of their own.
 func newLimitedTeams(t *testing.T, models, teams string, lm *limiter.Limiter, faults mock.Faults, clock *testClock, setup ...func(*Gateway)) *limitedGateway {
 	t.Helper()
 	m := mock.New(mock.Options{Name: "mock1", Faults: faults})
 	up := httptest.NewServer(m)
 	t.Cleanup(up.Close)
-	raw := fmt.Sprintf(`{
-		"providers": [{"name": "mock1", "base_url": "http://127.0.0.1:1"}],
-		"models": %s,
-		"teams": %s
-	}`, models, teams)
-	cfg, err := config.Parse([]byte(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := limitedConfig(t, models, teams)
 	p := provider.NewOpenAI(provider.OpenAIOptions{Name: "mock1", BaseURL: up.URL + "/v1", RequestTimeout: 2 * time.Second, StreamIdleTimeout: 2 * time.Second})
 	logs := &syncBuffer{}
 	gw, err := New(cfg, map[string]chat.Provider{"mock1": p}, slog.New(slog.NewJSONHandler(logs, nil)))

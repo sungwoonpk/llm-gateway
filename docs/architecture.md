@@ -37,7 +37,7 @@ A refused request never reaches a provider. The tests count the provider's reque
 | `cmd/llm-gateway` | The command line: `serve`, `mock`, `keygen`, `demo`, `loadtest`, `bench`. `selfstack.go` starts the in-process topology (two mocks and a gateway) that `demo`, `loadtest` and `bench` share. |
 | `internal/chat` | The types everything agrees on: `Request`, `Provider`, `Stream`, `Chunk`, `UpstreamError`. No I/O. |
 | `internal/config` | Strict JSON loading, defaults, and validation that reports every problem at once. |
-| `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. |
+| `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. Everything it derives from the configuration (keys, routes, limits, prices) lives in one immutable snapshot that a request takes when it starts and a reload replaces. |
 | `internal/router` | The policy: which provider answers, retries and backoff, the circuit breaker and the retry budget per provider. See [routing.md](routing.md). |
 | `internal/limiter` | The per-team requests, tokens and dollars: token buckets, budgets, the reservation and its settlement, a memory store and a Redis store behind one interface, and what to do when the store is down. See [limits.md](limits.md). |
 | `internal/usage` | The ledger of what each key used (requests and how they ended, tokens, dollars) per UTC day: recording in memory, a once-a-second flush to a memory store or a Redis store behind one interface. See [usage.md](usage.md). |

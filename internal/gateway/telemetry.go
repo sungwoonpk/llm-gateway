@@ -55,6 +55,12 @@ func (g *Gateway) SetTelemetry(m *metrics.Metrics, tp trace.TracerProvider) {
 	})
 }
 
+func (t *telemetry) reloaded(result string) {
+	if t.metrics != nil {
+		t.metrics.ConfigReload(result)
+	}
+}
+
 func (t *telemetry) AttemptStart(ctx context.Context, provider, model string) (context.Context, func(string)) {
 	ctx, span := t.tracer.Start(ctx, "provider.call "+provider, trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attribute.String("gen_ai.provider.name", provider), attribute.String("gen_ai.request.model", model)))

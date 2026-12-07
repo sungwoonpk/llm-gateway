@@ -50,6 +50,7 @@ func everything() *Metrics {
 	m.Skipped("p", "circuit_open")
 	m.BreakerChanged("p", 1, "open")
 	m.Limited("t", "", "requests")
+	m.ConfigReload("ok")
 	m.Gauge("limiter_degraded", "x", func() float64 { return 0 })
 	return m
 }

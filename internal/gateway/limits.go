@@ -57,12 +57,12 @@ func keySubject(team, key string) string {
 }
 
 // scopesOf lists the limits that apply to a request, narrowest first. A scope with no limits is left out.
-func (g *Gateway) scopesOf(id identity) []scope {
+func (s *snapshot) scopesOf(id identity) []scope {
 	var scopes []scope
-	if l, ok := g.keyLims[id]; ok {
+	if l, ok := s.keyLims[id]; ok {
 		scopes = append(scopes, scope{kind: "key", name: id.keyID, team: id.team, subject: keySubject(id.team, id.keyID), lim: l})
 	}
-	if l := g.limits[id.team]; !l.Unlimited() {
+	if l := s.limits[id.team]; !l.Unlimited() {
 		scopes = append(scopes, scope{kind: "team", name: id.team, team: id.team, subject: teamSubject(id.team), lim: l})
 	}
 	return scopes
@@ -114,17 +114,17 @@ type estimate struct {
 
 // estimate works out what a request is expected to use. withCost says whether any limit that applies has a budget, so
 // that the price is only worked out when it is needed.
-func (g *Gateway) estimate(req *chat.Request, rt route, withCost bool) estimate {
+func (s *snapshot) estimate(req *chat.Request, rt route, withCost bool) estimate {
 	var e estimate
 	if raw, ok := req.Raw("messages"); ok {
 		e.prompt = int64(len(raw)+bytesPerToken-1) / bytesPerToken
 	}
-	out := g.maxOutput(req)
+	out := s.maxOutput(req)
 	e.tokens = e.prompt + out
 	if withCost {
 		// Which provider will answer is not known yet, so the reservation assumes the most expensive one.
 		for _, t := range rt.targets {
-			if p, ok := g.prices[priceKey{t.Name, t.Model}]; ok {
+			if p, ok := s.prices[priceKey{t.Name, t.Model}]; ok {
 				e.cost = max(e.cost, costOf(p, e.prompt, out))
 			}
 		}
@@ -133,7 +133,7 @@ func (g *Gateway) estimate(req *chat.Request, rt route, withCost bool) estimate 
 }
 
 // maxOutput is the longest answer a request allows, or the configured default when it sets no limit.
-func (g *Gateway) maxOutput(req *chat.Request) int64 {
+func (s *snapshot) maxOutput(req *chat.Request) int64 {
 	for _, name := range []string{"max_completion_tokens", "max_tokens"} {
 		if raw, ok := req.Raw(name); ok {
 			if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil && n > 0 {
@@ -141,7 +141,7 @@ func (g *Gateway) maxOutput(req *chat.Request) int64 {
 			}
 		}
 	}
-	return int64(g.cfg.Limiter.DefaultMaxOutputTokens)
+	return int64(s.cfg.Limiter.DefaultMaxOutputTokens)
 }
 
 // costOf is in millionths of a dollar. A price in dollars per million tokens is, as a number, the cost of one token in
@@ -155,7 +155,7 @@ func costOf(p config.Price, prompt, completion int64) int64 {
 // reservation is released as if it had never been made: a request that did not run uses up nothing. The admission is
 // nil for a request with no limits at all. When ok is false the response has been written.
 func (g *Gateway) admit(w http.ResponseWriter, r *http.Request, in *info, id identity, req *chat.Request, rt route) (adm *admission, est estimate, ok bool) {
-	scopes := g.scopesOf(id)
+	scopes := in.snap.scopesOf(id)
 	if len(scopes) == 0 {
 		return nil, estimate{}, true
 	}
@@ -163,7 +163,7 @@ func (g *Gateway) admit(w http.ResponseWriter, r *http.Request, in *info, id ide
 	for _, sc := range scopes {
 		withCost = withCost || sc.lim.BudgetMicros > 0
 	}
-	est = g.estimate(req, rt, withCost)
+	est = in.snap.estimate(req, rt, withCost)
 	adm = &admission{}
 	decisions := make([]limiter.Decision, 0, len(scopes))
 	for _, sc := range scopes {
@@ -255,11 +255,11 @@ func setLimitHeaders(w http.ResponseWriter, scopes []scope, ds []limiter.Decisio
 
 // costMicros is what a finished request cost in millionths of a dollar, from the usage the provider reported and the
 // price of the target that answered. It is zero when either is missing.
-func (g *Gateway) costMicros(in *info) int64 {
+func (s *snapshot) costMicros(in *info) int64 {
 	if in.usage == nil {
 		return 0
 	}
-	p, ok := g.prices[priceKey{in.provider, in.upstreamModel}]
+	p, ok := s.prices[priceKey{in.provider, in.upstreamModel}]
 	if !ok {
 		return 0
 	}
@@ -267,7 +267,7 @@ func (g *Gateway) costMicros(in *info) int64 {
 }
 
 // costOf is that cost in dollars.
-func (g *Gateway) costOf(in *info) float64 { return float64(g.costMicros(in)) / 1e6 }
+func (s *snapshot) costOf(in *info) float64 { return float64(s.costMicros(in)) / 1e6 }
 
 // settle replaces the reservation with what the request really used. A request that failed before any answer reached
 // the client gives everything back.
@@ -284,7 +284,7 @@ func (g *Gateway) settle(adm *admission, in *info, est estimate) {
 		prompt, completion = est.prompt, (in.outBytes+bytesPerToken-1)/bytesPerToken
 	}
 	var cost int64
-	if p, ok := g.prices[priceKey{in.provider, in.upstreamModel}]; ok {
+	if p, ok := in.snap.prices[priceKey{in.provider, in.upstreamModel}]; ok {
 		cost = costOf(p, prompt, completion)
 	}
 	adm.settle(prompt+completion, cost)
