@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sungwoonpk/llm-gateway/internal/chat"
@@ -40,43 +41,30 @@ type team struct {
 	allowed map[string]bool // empty means every model
 }
 
-// Gateway is an http.Handler.
-type Gateway struct {
-	cfg    *config.Config
-	router *router.Router
-	routes map[string]route
-	keys   map[[sha256.Size]byte]identity
-	teams  map[string]team
-	log    *slog.Logger
-	mux    *http.ServeMux
-
-	tel     *telemetry
-	limiter *limiter.Limiter
+// snapshot is everything the gateway derives from the configuration that a reload can replace: the model chains and
+// their prices, the teams and their keys and limits. A request takes the current snapshot when it starts and uses that
+// one until it ends, so a reload in the middle of a request changes nothing for it.
+type snapshot struct {
+	cfg     *config.Config
+	routes  map[string]route
+	keys    map[[sha256.Size]byte]identity
+	teams   map[string]team
 	limits  map[string]limiter.Limits   // by team name
 	keyLims map[identity]limiter.Limits // by team and key id, only for keys that have limits of their own
 	prices  map[priceKey]config.Price
-	usage   *usage.Ledger
-	now     func() time.Time
 }
 
-// New wires the configuration to the providers. providers is keyed by provider name. The options are for the router,
-// and exist so that tests can control time and the wait between retries.
-func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logger, opts ...router.Option) (*Gateway, error) {
-	g := &Gateway{
+// buildSnapshot turns a configuration into what requests work with. providers is keyed by provider name and holds every
+// provider the configuration uses.
+func buildSnapshot(cfg *config.Config, providers map[string]chat.Provider) (*snapshot, error) {
+	s := &snapshot{
 		cfg:     cfg,
 		routes:  map[string]route{},
 		keys:    map[[sha256.Size]byte]identity{},
 		teams:   map[string]team{},
-		log:     log,
 		limits:  map[string]limiter.Limits{},
 		keyLims: map[identity]limiter.Limits{},
-		tel:     newTelemetry(),
 		prices:  map[priceKey]config.Price{},
-		now:     time.Now,
-		// Replaced by SetUsage when the totals are shared through Redis.
-		usage: usage.New(usage.NewMemory(nil), usage.Options{Log: log}),
-		// Replaced by SetLimiter when the counters are shared through Redis.
-		limiter: limiter.New(limiter.Options{Log: log}),
 	}
 	slowAfter, hedge := map[string]time.Duration{}, map[string]bool{}
 	for _, p := range cfg.Providers {
@@ -91,11 +79,64 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 			}
 			rt.targets = append(rt.targets, router.Target{Provider: p, Name: t.Provider, Model: t.Model, SlowAfter: slowAfter[t.Provider], Hedge: hedge[t.Provider]})
 			if t.Price != nil {
-				g.prices[priceKey{t.Provider, t.Model}] = *t.Price
+				s.prices[priceKey{t.Provider, t.Model}] = *t.Price
 			}
 		}
-		g.routes[m.Alias] = rt
+		s.routes[m.Alias] = rt
 	}
+	for _, t := range cfg.Teams {
+		allowed := map[string]bool{}
+		for _, a := range t.Models {
+			allowed[a] = true
+		}
+		s.teams[t.Name] = team{allowed: allowed}
+		s.limits[t.Name] = limitsOf(t.Limits)
+		for _, k := range t.Keys {
+			raw, err := hex.DecodeString(k.SHA256)
+			if err != nil || len(raw) != sha256.Size {
+				return nil, fmt.Errorf("team %q key %q: bad sha256", t.Name, k.ID)
+			}
+			s.keys[[sha256.Size]byte(raw)] = identity{team: t.Name, keyID: k.ID}
+			if l := limitsOf(k.Limits); !l.Unlimited() {
+				s.keyLims[identity{team: t.Name, keyID: k.ID}] = l
+			}
+		}
+	}
+	return s, nil
+}
+
+// Gateway is an http.Handler.
+type Gateway struct {
+	snap      atomic.Pointer[snapshot]
+	providers map[string]chat.Provider
+	router    *router.Router
+	log       *slog.Logger
+	mux       *http.ServeMux
+
+	tel     *telemetry
+	limiter *limiter.Limiter
+	usage   *usage.Ledger
+	now     func() time.Time
+}
+
+// New wires the configuration to the providers. providers is keyed by provider name. The options are for the router,
+// and exist so that tests can control time and the wait between retries.
+func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logger, opts ...router.Option) (*Gateway, error) {
+	g := &Gateway{
+		providers: providers,
+		log:       log,
+		tel:       newTelemetry(),
+		now:       time.Now,
+		// Replaced by SetUsage when the totals are shared through Redis.
+		usage: usage.New(usage.NewMemory(nil), usage.Options{Log: log}),
+		// Replaced by SetLimiter when the counters are shared through Redis.
+		limiter: limiter.New(limiter.Options{Log: log}),
+	}
+	snap, err := buildSnapshot(cfg, providers)
+	if err != nil {
+		return nil, err
+	}
+	g.snap.Store(snap)
 	names := make([]string, 0, len(providers))
 	for name := range providers {
 		names = append(names, name)
@@ -105,24 +146,6 @@ func New(cfg *config.Config, providers map[string]chat.Provider, log *slog.Logge
 		g.tel.breakerChanged(provider, to)
 	})}, opts...)
 	g.router = router.New(policyOf(cfg.Routing), names, opts...)
-	for _, t := range cfg.Teams {
-		allowed := map[string]bool{}
-		for _, a := range t.Models {
-			allowed[a] = true
-		}
-		g.teams[t.Name] = team{allowed: allowed}
-		g.limits[t.Name] = limitsOf(t.Limits)
-		for _, k := range t.Keys {
-			raw, err := hex.DecodeString(k.SHA256)
-			if err != nil || len(raw) != sha256.Size {
-				return nil, fmt.Errorf("team %q key %q: bad sha256", t.Name, k.ID)
-			}
-			g.keys[[sha256.Size]byte(raw)] = identity{team: t.Name, keyID: k.ID}
-			if l := limitsOf(k.Limits); !l.Unlimited() {
-				g.keyLims[identity{team: t.Name, keyID: k.ID}] = l
-			}
-		}
-	}
 	g.mux = http.NewServeMux()
 	g.mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
 	g.mux.HandleFunc("GET /v1/models", g.listModels)
@@ -160,6 +183,8 @@ func HashKey(key string) string {
 
 // info is what one request learns about itself on the way through. It is logged once, when the request ends.
 type info struct {
+	// snap is the configuration this request runs under, taken when it started.
+	snap     *snapshot
 	id       string
 	team     string
 	keyID    string
@@ -188,7 +213,7 @@ type ctxKey struct{}
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	began := g.now() // the same moment on the gateway's own clock, which is what decides the day a request belongs to
-	in := &info{id: requestID(r), outcome: "ok"}
+	in := &info{id: requestID(r), outcome: "ok", snap: g.snap.Load()}
 	w.Header().Set("X-Request-Id", in.id)
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
 	ctx, span := g.tel.begin(r)
@@ -198,7 +223,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	g.mux.ServeHTTP(rec, r.WithContext(context.WithValue(ctx, ctxKey{}, in)))
-	g.tel.end(span, in, rec.status, time.Since(start), g.costOf(in))
+	g.tel.end(span, in, rec.status, time.Since(start), in.snap.costOf(in))
 	g.recordUsage(r, in, began)
 
 	attrs := []any{
@@ -274,19 +299,19 @@ func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // authenticate maps "Authorization: Bearer <key>" to a team. The key is hashed first and the hash is looked up, so
 // the comparison never touches the key itself and a guess learns nothing from how long the lookup takes.
-func (g *Gateway) authenticate(r *http.Request) (identity, bool) {
+func (s *snapshot) authenticate(r *http.Request) (identity, bool) {
 	h := r.Header.Get("Authorization")
 	token, ok := strings.CutPrefix(h, "Bearer ")
 	if !ok || token == "" {
 		return identity{}, false
 	}
-	id, ok := g.keys[sha256.Sum256([]byte(strings.TrimSpace(token)))]
+	id, ok := s.keys[sha256.Sum256([]byte(strings.TrimSpace(token)))]
 	return id, ok
 }
 
 func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	in := infoOf(r)
-	id, ok := g.authenticate(r)
+	id, ok := in.snap.authenticate(r)
 	if !ok {
 		in.outcome = "unauthorized"
 		w.Header().Set("WWW-Authenticate", `Bearer realm="llm-gateway"`)
@@ -295,7 +320,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	in.team, in.keyID = id.team, id.keyID
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBodyBytes))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, in.snap.cfg.MaxBodyBytes))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
@@ -314,11 +339,11 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	in.model, in.stream = req.Model, req.Stream
 
-	rt, ok := g.routes[req.Model]
+	rt, ok := in.snap.routes[req.Model]
 	if ok {
 		in.alias = req.Model
 	}
-	if t := g.teams[id.team]; !ok || (len(t.allowed) > 0 && !t.allowed[req.Model]) {
+	if t := in.snap.teams[id.team]; !ok || (len(t.allowed) > 0 && !t.allowed[req.Model]) {
 		// The same answer for a model that does not exist and one this team may not use, so the list of models
 		// cannot be probed through another team's key.
 		in.outcome = "model_not_found"
@@ -480,7 +505,7 @@ func classify(err error) (status int, code, msg string) {
 
 func (g *Gateway) listModels(w http.ResponseWriter, r *http.Request) {
 	in := infoOf(r)
-	id, ok := g.authenticate(r)
+	id, ok := in.snap.authenticate(r)
 	if !ok {
 		in.outcome = "unauthorized"
 		w.Header().Set("WWW-Authenticate", `Bearer realm="llm-gateway"`)
@@ -488,14 +513,14 @@ func (g *Gateway) listModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.team, in.keyID = id.team, id.keyID
-	t := g.teams[id.team]
+	t := in.snap.teams[id.team]
 	type model struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
 		OwnedBy string `json:"owned_by"`
 	}
 	data := []model{}
-	for alias := range g.routes {
+	for alias := range in.snap.routes {
 		if len(t.allowed) == 0 || t.allowed[alias] {
 			// Which providers stand behind an alias is the operator's business, not the client's.
 			data = append(data, model{ID: alias, Object: "model", OwnedBy: "llm-gateway"})

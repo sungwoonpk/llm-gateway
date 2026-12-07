@@ -25,7 +25,7 @@ func (g *Gateway) recordUsage(r *http.Request, in *info, began time.Time) {
 	if !isChat(r) || in.team == "" {
 		return
 	}
-	c := usage.Counts{Requests: 1, CostMicros: g.costMicros(in)}
+	c := usage.Counts{Requests: 1, CostMicros: in.snap.costMicros(in)}
 	switch in.outcome {
 	case "ok":
 		c.OK = 1
@@ -69,8 +69,8 @@ func (g *Gateway) usageRange(r *http.Request, maxDays int) (from, to time.Time, 
 }
 
 // limitsFor finds the limits written in the configuration for a team and, when key is not empty, for one of its keys.
-func (g *Gateway) limitsFor(teamName, key string) *config.Limits {
-	for _, t := range g.cfg.Teams {
+func (s *snapshot) limitsFor(teamName, key string) *config.Limits {
+	for _, t := range s.cfg.Teams {
 		if t.Name != teamName {
 			continue
 		}
@@ -98,7 +98,7 @@ func usageFailed(w http.ResponseWriter, err error) {
 // shows another key of the team. It is not counted in the usage it reports, and does not use up a limit.
 func (g *Gateway) keyUsage(w http.ResponseWriter, r *http.Request) {
 	in := infoOf(r)
-	id, ok := g.authenticate(r)
+	id, ok := in.snap.authenticate(r)
 	if !ok {
 		in.outcome = "unauthorized"
 		w.Header().Set("WWW-Authenticate", `Bearer realm="llm-gateway"`)
@@ -158,7 +158,7 @@ func (g *Gateway) keyUsage(w http.ResponseWriter, r *http.Request) {
 		Days       []day        `json:"days"`
 		Limits     limits       `json:"limits"`
 	}{"usage", id.team, id.keyID, from.Format(usage.DayFormat), to.Format(usage.DayFormat), keyTotal, teamTotal, days,
-		limits{g.limitsFor(id.team, id.keyID), g.limitsFor(id.team, "")}})
+		limits{in.snap.limitsFor(id.team, id.keyID), in.snap.limitsFor(id.team, "")}})
 }
 
 // OperatorUsage is the report for the people who run the gateway: every team and every key, by day. It has no
@@ -166,6 +166,7 @@ func (g *Gateway) keyUsage(w http.ResponseWriter, r *http.Request) {
 // parameters are from, to and team.
 func (g *Gateway) OperatorUsage() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg := g.snap.Load().cfg // one configuration for the whole report, even if a reload happens meanwhile
 		from, to, err := g.usageRange(r, usage.Retention)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -173,7 +174,7 @@ func (g *Gateway) OperatorUsage() http.Handler {
 		}
 		var teams []string
 		only := r.URL.Query().Get("team")
-		for _, t := range g.cfg.Teams {
+		for _, t := range cfg.Teams {
 			if only == "" || t.Name == only {
 				teams = append(teams, t.Name)
 			}
@@ -216,7 +217,7 @@ func (g *Gateway) OperatorUsage() http.Handler {
 			days = append(days, dayRow{Date: row.Day, Team: row.Team, Key: row.Key, Usage: row.Counts})
 		}
 		out := []teamTotals{}
-		for _, t := range g.cfg.Teams {
+		for _, t := range cfg.Teams {
 			if only != "" && t.Name != only {
 				continue
 			}
