@@ -225,8 +225,8 @@ func TestEveryProviderDown(t *testing.T) {
 }
 
 func TestUnsupportedFeaturesGetTheirOwnAnswer(t *testing.T) {
-	tools := `,"tools":[{"type":"function","function":{"name":"f"}}]}`
-	body := strings.Replace(askResilient, `}]}`, `}]`, 1) + tools
+	jsonMode := `,"response_format":{"type":"json_object"}}`
+	body := strings.Replace(askResilient, `}]}`, `}]`, 1) + jsonMode
 	claudeOnly := strings.Replace(body, "resilient", "claude-only", 1)
 
 	c := newChain(t, mock.Faults{}, mock.Faults{})
@@ -308,5 +308,154 @@ func TestModelListHidesTheProviders(t *testing.T) {
 	}
 	if strings.Join(ids, ",") != "cheap,claude-only,resilient" {
 		t.Fatalf("%v", ids)
+	}
+}
+
+const weatherTool = `{"type":"function","function":{"name":"get_weather","description":"Weather in a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}`
+
+type toolAnswer struct {
+	Choices []struct {
+		Message struct {
+			Content   *string `json:"content"`
+			ToolCalls []struct {
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage chat.Usage `json:"usage"`
+}
+
+func readToolAnswer(t *testing.T, resp *http.Response) toolAnswer {
+	t.Helper()
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var a toolAnswer
+	if err := json.Unmarshal([]byte(body), &a); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	return a
+}
+
+func TestAToolConversationFailsOverToAnAnthropicProviderAndGoesOn(t *testing.T) {
+	c := newChain(t, down, mock.Faults{})
+	ask := `{"model":"resilient","tools":[` + weatherTool + `],"messages":[{"role":"user","content":"weather in Seoul"}]}`
+
+	resp := c.chat(keyA, ask)
+	if resp.Header.Get("X-Gateway-Provider") != "mock2" {
+		t.Fatalf("headers %v", resp.Header)
+	}
+	a := readToolAnswer(t, resp)
+	msg := a.Choices[0].Message
+	if a.Choices[0].FinishReason != "tool_calls" || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Name != "get_weather" || msg.ToolCalls[0].Type != "function" {
+		t.Fatalf("the call should arrive as an OpenAI tool call: %+v", a)
+	}
+	if !strings.Contains(msg.ToolCalls[0].Function.Arguments, `"city":"weather in Seoul"`) || a.Usage.TotalTokens == 0 {
+		t.Fatalf("%+v", a)
+	}
+
+	// The client runs the tool and sends the result back, as OpenAI's protocol says. The answer comes in words.
+	call := msg.ToolCalls[0]
+	follow := `{"model":"resilient","tools":[` + weatherTool + `],"messages":[{"role":"user","content":"weather in Seoul"},
+	  {"role":"assistant","content":null,"tool_calls":[{"id":"` + call.ID + `","type":"function","function":{"name":"get_weather","arguments":` + quote(call.Function.Arguments) + `}}]},
+	  {"role":"tool","tool_call_id":"` + call.ID + `","content":"sunny, 21 degrees"}]}`
+	resp = c.chat(keyA, follow)
+	a = readToolAnswer(t, resp)
+	if a.Choices[0].FinishReason != "stop" || a.Choices[0].Message.Content == nil || !strings.Contains(*a.Choices[0].Message.Content, "after the tool returned: sunny, 21 degrees") {
+		t.Fatalf("%+v", a)
+	}
+	if got := c.m2.Stats().Served; got != 2 {
+		t.Fatalf("the backup answered %d times", got)
+	}
+}
+
+func quote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestAToolCallThatIsStreamedFailsOverToo(t *testing.T) {
+	c := newChain(t, down, mock.Faults{})
+	ask := `{"model":"resilient","stream":true,"stream_options":{"include_usage":true},"tools":[` + weatherTool + `],"messages":[{"role":"user","content":"weather in Seoul"}]}`
+	resp := c.chat(keyA, ask)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Gateway-Provider") != "mock2" {
+		t.Fatalf("status %d, headers %v", resp.StatusCode, resp.Header)
+	}
+	ev := events(t, resp.Body)
+	if ev[len(ev)-1] != "[DONE]" {
+		t.Fatalf("events %v", ev)
+	}
+	var args strings.Builder
+	var name, finish string
+	var usage bool
+	for _, e := range ev[:len(ev)-1] {
+		var ch struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []struct {
+						Index    int `json:"index"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *chat.Usage `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(e), &ch); err != nil {
+			t.Fatalf("%s: %v", e, err)
+		}
+		usage = usage || ch.Usage != nil
+		for _, c := range ch.Choices {
+			if c.FinishReason != nil {
+				finish = *c.FinishReason
+			}
+			for _, tc := range c.Delta.ToolCalls {
+				if tc.Function.Name != "" {
+					name = tc.Function.Name
+				}
+				args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+	if name != "get_weather" || finish != "tool_calls" || !usage || !strings.Contains(args.String(), `"city":"weather in Seoul"`) {
+		t.Fatalf("name %q finish %q usage %v args %q", name, finish, usage, args.String())
+	}
+}
+
+func TestAToolRequestAnsweredByAnOpenAIProviderIsPassedOnAsItIs(t *testing.T) {
+	c := newChain(t, mock.Faults{}, mock.Faults{})
+	resp := c.chat(keyA, `{"model":"resilient","tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather in Seoul"}]}`)
+	if resp.Header.Get("X-Gateway-Provider") != "mock1" {
+		t.Fatalf("headers %v", resp.Header)
+	}
+	a := readToolAnswer(t, resp)
+	if a.Choices[0].FinishReason != "tool_calls" || len(a.Choices[0].Message.ToolCalls) != 1 || !strings.HasPrefix(a.Choices[0].Message.ToolCalls[0].ID, "call_") {
+		t.Fatalf("%+v", a)
+	}
+	if c.m2.Stats().Requests != 0 {
+		t.Fatal("the backup should not have been asked")
+	}
+}
+
+func TestToolCallsAndResultsAreRefusedByTheBackupWhenTheyCannotBeExpressed(t *testing.T) {
+	// A conversation with calls in it and no tools beside it: Anthropic would refuse it, so the translation does not
+	// send it, and the client is told what is wrong with the request, not that the backup failed.
+	c := newChain(t, mock.Faults{}, mock.Faults{})
+	body := `{"model":"claude-only","messages":[{"role":"user","content":"x"},
+	  {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+	  {"role":"tool","tool_call_id":"c1","content":"ok"}]}`
+	resp := c.chat(keyA, body)
+	if resp.StatusCode != 400 || errorOf(t, resp).Error.Code != "unsupported_by_provider" || c.m2.Stats().Requests != 0 {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }
