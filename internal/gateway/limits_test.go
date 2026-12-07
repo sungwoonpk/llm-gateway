@@ -463,3 +463,19 @@ func TestTheAnsweringTargetsOwnPriceIsWhatIsCharged(t *testing.T) {
 func newBrokenLimiter(clock *testClock) *limiter.Limiter {
 	return limiter.New(limiter.Options{Store: &brokenStore{}, Policy: limiter.PolicyLocal, Now: clock.Now})
 }
+
+func TestTheToolsOfARequestAreCountedInItsPromptEstimate(t *testing.T) {
+	tools := `"tools":[{"type":"function","function":{"name":"lookup","description":"` + strings.Repeat("a long description of what the tool does. ", 90) + `","parameters":{"type":"object","properties":{}}}}],`
+	messages := `[{"role":"user","content":"what is a gateway"}]`
+	g := newLimited(t, `{"tokens_per_minute": 100000}`, nil, mock.Faults{}, nil)
+
+	resp := g.chat(keyA, askWith(`"max_tokens": 100,`+tools))
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d", resp.StatusCode)
+	}
+	toolBytes := len(strings.TrimSuffix(strings.SplitN(tools, `"tools":`, 2)[1], ","))
+	want := int64(100000) - 100 - int64(len(messages)+toolBytes+3)/4
+	if got := header(t, resp, "X-RateLimit-Remaining-Tokens"); got != want {
+		t.Fatalf("remaining tokens = %d, want %d: the reservation should hold back the tools' tokens as well as the messages'", got, want)
+	}
+}

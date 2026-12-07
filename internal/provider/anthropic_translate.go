@@ -27,6 +27,20 @@ type anthropicRequest struct {
 	StopSequences []string           `json:"stop_sequences,omitempty"`
 	Stream        bool               `json:"stream,omitempty"`
 	Metadata      *anthropicMetadata `json:"metadata,omitempty"`
+	Tools         []anthropicTool    `json:"tools,omitempty"`
+	ToolChoice    *anthropicChoice   `json:"tool_choice,omitempty"`
+}
+
+type anthropicTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+type anthropicChoice struct {
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	DisableParallelToolUse bool   `json:"disable_parallel_tool_use,omitempty"`
 }
 
 type anthropicMetadata struct {
@@ -42,6 +56,12 @@ type anthropicBlock struct {
 	Type   string           `json:"type"`
 	Text   string           `json:"text,omitempty"`
 	Source *anthropicSource `json:"source,omitempty"`
+	// A tool the model calls (tool_use) and what came of it (tool_result).
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	Content   string          `json:"content,omitempty"`
 }
 
 type anthropicSource struct {
@@ -56,7 +76,7 @@ type anthropicSource struct {
 // fields, so they cannot be passed on as they are for an OpenAI provider.
 
 // fieldsRefused would change what the request means if they were dropped.
-var fieldsRefused = []string{"tools", "tool_choice", "functions", "function_call", "response_format", "logprobs", "top_logprobs", "audio", "modalities", "prediction"}
+var fieldsRefused = []string{"functions", "function_call", "response_format", "logprobs", "top_logprobs", "audio", "modalities", "prediction"}
 
 // asksForNothing recognises the values that some clients send on every request to say that they want nothing from a
 // field, so that refusing them would refuse almost every request from those clients.
@@ -68,7 +88,7 @@ func asksForNothing(field string, raw json.RawMessage) bool {
 	switch field {
 	case "logprobs":
 		return v == nil || v == false
-	case "tools", "functions":
+	case "functions":
 		l, ok := v.([]any)
 		return v == nil || (ok && len(l) == 0)
 	case "modalities":
@@ -77,8 +97,6 @@ func asksForNothing(field string, raw json.RawMessage) bool {
 	case "response_format":
 		m, ok := v.(map[string]any)
 		return v == nil || (ok && m["type"] == "text")
-	case "tool_choice":
-		return v == nil || v == "none"
 	}
 	return v == nil
 }
@@ -97,6 +115,9 @@ func toAnthropic(provider string, req *chat.Request, model string, defaultMaxTok
 	}
 
 	out := anthropicRequest{Model: model, MaxTokens: defaultMaxTokens, Stream: req.Stream}
+	if err := addTools(provider, req, &out); err != nil {
+		return nil, err
+	}
 
 	for _, name := range []string{"max_tokens", "max_completion_tokens"} {
 		if raw, ok := req.Raw(name); ok && string(raw) != "null" {
@@ -146,18 +167,40 @@ func toAnthropic(provider string, req *chat.Request, model string, defaultMaxTok
 
 	raw, _ := req.Raw("messages")
 	var messages []struct {
-		Role       string          `json:"role"`
-		Content    json.RawMessage `json:"content"`
-		ToolCalls  json.RawMessage `json:"tool_calls"`
-		ToolCallID string          `json:"tool_call_id"`
+		Role         string          `json:"role"`
+		Content      json.RawMessage `json:"content"`
+		ToolCalls    json.RawMessage `json:"tool_calls"`
+		ToolCallID   string          `json:"tool_call_id"`
+		FunctionCall json.RawMessage `json:"function_call"`
 	}
 	if err := json.Unmarshal(raw, &messages); err != nil {
 		return nil, no("messages in a shape the translator cannot read")
 	}
 	var system []string
+	toolTurns := false    // the conversation has tool calls or results in it
+	afterResults := false // the last message written is a user message made of tool results
 	for _, m := range messages {
-		if len(m.ToolCalls) > 0 && string(m.ToolCalls) != "null" || m.ToolCallID != "" || m.Role == "tool" || m.Role == "function" {
-			return nil, no("tool calls and tool results in messages")
+		if len(m.FunctionCall) > 0 && string(m.FunctionCall) != "null" || m.Role == "function" {
+			return nil, no("function calls in messages (the legacy form: use tools)")
+		}
+		hasCalls := len(m.ToolCalls) > 0 && string(m.ToolCalls) != "null"
+		if hasCalls && m.Role != "assistant" || m.ToolCallID != "" && m.Role != "tool" {
+			return nil, no("tool calls or results in a message of the wrong role")
+		}
+		if m.Role == "tool" {
+			toolTurns = true
+			block, err := toolResult(provider, m.ToolCallID, m.Content)
+			if err != nil {
+				return nil, err
+			}
+			if afterResults { // the results of parallel calls go together, in one user message
+				last := &out.Messages[len(out.Messages)-1]
+				last.Content = append(last.Content.([]anthropicBlock), block)
+			} else {
+				out.Messages = append(out.Messages, anthropicMessage{Role: "user", Content: []anthropicBlock{block}})
+			}
+			afterResults = true
+			continue
 		}
 		blocks, err := contentBlocks(provider, m.Content)
 		if err != nil {
@@ -172,16 +215,31 @@ func toAnthropic(provider string, req *chat.Request, model string, defaultMaxTok
 				system = append(system, b.Text)
 			}
 		case "user", "assistant":
-			if len(blocks) == 0 {
-				continue // Anthropic refuses empty text blocks, so an empty message is left out
-			}
 			if m.Role == "assistant" {
 				for _, b := range blocks {
 					if b.Type != "text" {
 						return nil, no("anything but text in an assistant message")
 					}
 				}
+				if hasCalls {
+					toolTurns = true
+					calls, err := toolUses(provider, m.ToolCalls)
+					if err != nil {
+						return nil, err
+					}
+					blocks = append(blocks, calls...)
+				}
 			}
+			if len(blocks) == 0 {
+				continue // Anthropic refuses empty text blocks, so an empty message is left out
+			}
+			if m.Role == "user" && afterResults { // what the user says next follows the results, in the same message
+				last := &out.Messages[len(out.Messages)-1]
+				last.Content = append(last.Content.([]anthropicBlock), blocks...)
+				afterResults = false
+				continue
+			}
+			afterResults = false
 			if len(blocks) == 1 && blocks[0].Type == "text" {
 				out.Messages = append(out.Messages, anthropicMessage{Role: m.Role, Content: blocks[0].Text})
 			} else {
@@ -190,6 +248,9 @@ func toAnthropic(provider string, req *chat.Request, model string, defaultMaxTok
 		default:
 			return nil, no("the message role " + fmt.Sprintf("%q", m.Role))
 		}
+	}
+	if toolTurns && len(out.Tools) == 0 {
+		return nil, no("tool calls and results in messages without the tools they belong to")
 	}
 	if len(out.Messages) == 0 {
 		return nil, no("a request with no user or assistant message")
@@ -260,8 +321,11 @@ type anthropicResponse struct {
 	ID      string `json:"id"`
 	Model   string `json:"model"`
 	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type  string          `json:"type"`
+		Text  string          `json:"text"`
+		ID    string          `json:"id"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
 	} `json:"content"`
 	StopReason string `json:"stop_reason"`
 	Usage      struct {
@@ -286,6 +350,18 @@ func finishReason(stop string) any {
 	return "stop"
 }
 
+// argumentsOf is the input of a tool call as OpenAI carries it, a string of JSON. A call with no input has none to show.
+func argumentsOf(input json.RawMessage) string {
+	if len(bytes.TrimSpace(input)) == 0 || string(input) == "null" {
+		return "{}"
+	}
+	var buf bytes.Buffer
+	if json.Compact(&buf, input) != nil {
+		return string(input)
+	}
+	return buf.String()
+}
+
 func chatID(id string) string { return "chatcmpl-" + strings.TrimPrefix(id, "msg_") }
 
 func usageOf(in, out int) *chat.Usage {
@@ -299,9 +375,23 @@ func fromAnthropic(body []byte, now time.Time) ([]byte, *chat.Usage, error) {
 		return nil, nil, err
 	}
 	var text strings.Builder
+	var calls []any
 	for _, c := range a.Content {
-		if c.Type == "text" {
+		switch c.Type {
+		case "text":
 			text.WriteString(c.Text)
+		case "tool_use":
+			calls = append(calls, map[string]any{
+				"id": c.ID, "type": "function",
+				"function": map[string]any{"name": c.Name, "arguments": argumentsOf(c.Input)},
+			})
+		}
+	}
+	message := map[string]any{"role": "assistant", "content": text.String()}
+	if len(calls) > 0 {
+		message["tool_calls"] = calls
+		if text.Len() == 0 {
+			message["content"] = nil // as OpenAI says it when a message is only calls
 		}
 	}
 	u := usageOf(a.Usage.InputTokens, a.Usage.OutputTokens)
@@ -309,7 +399,7 @@ func fromAnthropic(body []byte, now time.Time) ([]byte, *chat.Usage, error) {
 		"id": chatID(a.ID), "object": "chat.completion", "created": now.Unix(), "model": a.Model,
 		"choices": []any{map[string]any{
 			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": text.String()},
+			"message":       message,
 			"finish_reason": finishReason(a.StopReason),
 		}},
 		"usage": u,
@@ -327,6 +417,21 @@ type anthropicStream struct {
 	created  int64
 	input    int
 	output   int
+	// tools are the tool_use blocks of this answer, by the index of their block. OpenAI numbers the calls of a message
+	// from 0, whatever blocks came before them.
+	tools map[int]*streamedCall
+}
+
+type streamedCall struct {
+	index int
+	// sawArguments is whether any of the input has been forwarded. A call that has none gets "{}", because a client
+	// that parses the arguments once the call is complete would fail on an empty string.
+	sawArguments bool
+}
+
+// toolChunk is a chunk that carries part of one tool call.
+func (a *anthropicStream) toolChunk(call map[string]any) chat.Chunk {
+	return a.chunk(map[string]any{"tool_calls": []any{call}}, nil)
 }
 
 func (a *anthropicStream) chunk(delta map[string]any, finish any) chat.Chunk {
@@ -358,13 +463,17 @@ func (a *anthropicStream) decode(_ string, data []byte) ([]chat.Chunk, bool, err
 			} `json:"usage"`
 		} `json:"message"`
 		Delta struct {
-			Type       string `json:"type"`
-			Text       string `json:"text"`
-			StopReason string `json:"stop_reason"`
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			PartialJSON string `json:"partial_json"`
+			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
+		Index        int `json:"index"`
 		ContentBlock struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
 		} `json:"content_block"`
 		Usage struct {
 			InputTokens  int `json:"input_tokens"`
@@ -384,12 +493,38 @@ func (a *anthropicStream) decode(_ string, data []byte) ([]chat.Chunk, bool, err
 		a.input, a.output = ev.Message.Usage.InputTokens, ev.Message.Usage.OutputTokens
 		return []chat.Chunk{a.chunk(map[string]any{"role": "assistant", "content": ""}, nil)}, false, nil
 	case "content_block_start":
-		if ev.ContentBlock.Type == "text" && ev.ContentBlock.Text != "" {
+		switch {
+		case ev.ContentBlock.Type == "text" && ev.ContentBlock.Text != "":
 			return []chat.Chunk{a.chunk(map[string]any{"content": ev.ContentBlock.Text}, nil)}, false, nil
+		case ev.ContentBlock.Type == "tool_use":
+			if a.tools == nil {
+				a.tools = map[int]*streamedCall{}
+			}
+			call := &streamedCall{index: len(a.tools)}
+			a.tools[ev.Index] = call
+			return []chat.Chunk{a.toolChunk(map[string]any{
+				"index": call.index, "id": ev.ContentBlock.ID, "type": "function",
+				"function": map[string]any{"name": ev.ContentBlock.Name, "arguments": ""},
+			})}, false, nil
 		}
 	case "content_block_delta":
-		if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
+		switch {
+		case ev.Delta.Type == "text_delta" && ev.Delta.Text != "":
 			return []chat.Chunk{a.chunk(map[string]any{"content": ev.Delta.Text}, nil)}, false, nil
+		case ev.Delta.Type == "input_json_delta" && ev.Delta.PartialJSON != "":
+			if call := a.tools[ev.Index]; call != nil {
+				call.sawArguments = true
+				return []chat.Chunk{a.toolChunk(map[string]any{
+					"index": call.index, "function": map[string]any{"arguments": ev.Delta.PartialJSON},
+				})}, false, nil
+			}
+		}
+	case "content_block_stop":
+		if call := a.tools[ev.Index]; call != nil && !call.sawArguments {
+			call.sawArguments = true
+			return []chat.Chunk{a.toolChunk(map[string]any{
+				"index": call.index, "function": map[string]any{"arguments": "{}"},
+			})}, false, nil
 		}
 	case "message_delta":
 		if ev.Usage.OutputTokens > 0 {
@@ -406,7 +541,7 @@ func (a *anthropicStream) decode(_ string, data []byte) ([]chat.Chunk, bool, err
 	case "error":
 		return nil, false, &chat.UpstreamError{Provider: a.provider, Status: errorStatus(ev.Error.Type), Body: bytes.Clone(data)}
 	}
-	// ping, content_block_stop, thinking and tool deltas, and events from the future: nothing to forward.
+	// ping, thinking deltas, and events from the future: nothing to forward.
 	return nil, false, nil
 }
 

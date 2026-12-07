@@ -167,15 +167,25 @@ func (m *Mock) gate(w http.ResponseWriter, r *http.Request, writeErr func(status
 }
 
 type message struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCalls  json.RawMessage `json:"tool_calls"`
+	ToolCallID string          `json:"tool_call_id"`
 }
 
 type request struct {
-	Model         string    `json:"model"`
-	Messages      []message `json:"messages"`
-	Stream        bool      `json:"stream"`
-	MaxTokens     int       `json:"max_tokens"`
+	Model     string    `json:"model"`
+	Messages  []message `json:"messages"`
+	Stream    bool      `json:"stream"`
+	MaxTokens int       `json:"max_tokens"`
+	Tools     []struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name       string         `json:"name"`
+			Parameters map[string]any `json:"parameters"`
+		} `json:"function"`
+	} `json:"tools"`
+	ToolChoice    json.RawMessage `json:"tool_choice"`
 	StreamOptions struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
@@ -197,6 +207,11 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := req.validateTools(); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody(err.Error(), "invalid_request_error"))
+		return
+	}
+
 	f, proceed := m.gate(w, r, func(status int, msg string) {
 		writeJSON(w, status, errorBody(msg, "server_error"))
 	})
@@ -204,6 +219,10 @@ func (m *Mock) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if tool, ok := req.toolToCall(); ok {
+		m.callTool(w, r, f, req, tool)
+		return
+	}
 	words, finish := m.reply(req)
 	usage := usageOf(req, len(words))
 	id := fmt.Sprintf("chatcmpl-%s-%d", m.name, m.seq.Add(1))
@@ -286,8 +305,16 @@ func (m *Mock) stream(w http.ResponseWriter, r *http.Request, f Faults, req requ
 
 // reply builds a short answer that names the provider and quotes the question, and so is different for every prompt.
 func (m *Mock) reply(req request) ([]string, string) {
-	question := lastUserText(req)
-	words := strings.Fields(fmt.Sprintf("Mock answer from %s to your question: %s", m.name, question))
+	said := fmt.Sprintf("Mock answer from %s to your question: %s", m.name, lastUserText(req))
+	if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == "tool" {
+		said = fmt.Sprintf("Mock answer from %s after the tool returned: %s", m.name, textOf(req.Messages[n-1].Content))
+	}
+	return m.limitWords(req, said)
+}
+
+// limitWords cuts an answer to the longest the mock gives, and to max_tokens, and says which of the two it was.
+func (m *Mock) limitWords(req request, said string) ([]string, string) {
+	words := strings.Fields(said)
 	const maxWords = 24
 	if len(words) > maxWords {
 		words = words[:maxWords]

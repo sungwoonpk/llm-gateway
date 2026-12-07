@@ -33,7 +33,7 @@ A refusal says which one it was: `key "batch-job" of team "search" is over its r
 
 ## How a request is counted
 
-1. The gateway estimates the request: its prompt (bytes of `messages` divided by four) plus the longest answer it allows (`max_completion_tokens`, then `max_tokens`, then `limiter.default_max_output_tokens`). For a budget it prices that at the most expensive target in the model's chain.
+1. The gateway estimates the request: its prompt (bytes of `messages` and `tools` divided by four) plus the longest answer it allows (`max_completion_tokens`, then `max_tokens`, then `limiter.default_max_output_tokens`). For a budget it prices that at the most expensive target in the model's chain.
 2. One atomic step checks the three limits and charges them all, or refuses and charges nothing.
 3. The request runs. When it ends, the estimate is replaced by the real count from the provider's usage numbers, and by the price of the target that answered.
 

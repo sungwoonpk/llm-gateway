@@ -116,9 +116,15 @@ type estimate struct {
 // that the price is only worked out when it is needed.
 func (s *snapshot) estimate(req *chat.Request, rt route, withCost bool) estimate {
 	var e estimate
-	if raw, ok := req.Raw("messages"); ok {
-		e.prompt = int64(len(raw)+bytesPerToken-1) / bytesPerToken
+	// The prompt is the messages and the tools offered: the definitions of tools are text the model reads, and an agent
+	// can send thousands of tokens of them with every request.
+	var size int
+	for _, name := range []string{"messages", "tools"} {
+		if raw, ok := req.Raw(name); ok {
+			size += len(raw)
+		}
 	}
+	e.prompt = int64(size+bytesPerToken-1) / bytesPerToken
 	out := s.maxOutput(req)
 	e.tokens = e.prompt + out
 	if withCost {

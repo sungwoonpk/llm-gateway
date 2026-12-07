@@ -201,6 +201,26 @@ jobs:
           grep -q '"object":"chat.completion.chunk"' stream.txt
           tail -2 stream.txt | grep -q '\[DONE\]'
 
+          # Tool calls fail over too. The second provider speaks the Anthropic protocol, so the tools are translated
+          # there and the call comes back as an OpenAI tool call. The result goes back the way OpenAI's protocol says.
+          tool='{"type":"function","function":{"name":"get_weather","description":"Weather in a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}'
+          curl -fsS http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+            -d '{"model":"smart","tools":['"$tool"'],"messages":[{"role":"user","content":"weather in Seoul"}]}' > toolcall.json
+          cat toolcall.json; echo
+          grep -q '"finish_reason":"tool_calls"' toolcall.json
+          grep -q '"name":"get_weather"' toolcall.json
+          call_id=$(grep -o '"id":"toolu_[^"]*"' toolcall.json | head -1 | cut -d'"' -f4)
+          [ -n "$call_id" ]
+          curl -fsS http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+            -d '{"model":"smart","tools":['"$tool"'],"messages":[{"role":"user","content":"weather in Seoul"},{"role":"assistant","content":null,"tool_calls":[{"id":"'"$call_id"'","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}}]},{"role":"tool","tool_call_id":"'"$call_id"'","content":"sunny, 21 degrees"}]}' > toolresult.json
+          cat toolresult.json; echo
+          grep -q 'after the tool returned: sunny, 21 degrees' toolresult.json
+          curl -sN http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+            -d '{"model":"smart","stream":true,"tools":['"$tool"'],"messages":[{"role":"user","content":"weather in Seoul"}]}' > toolstream.txt
+          grep -q '"tool_calls":\[{"function":{"arguments":' toolstream.txt
+          grep -q '"finish_reason":"tool_calls"' toolstream.txt
+          tail -2 toolstream.txt | grep -q '\[DONE\]'
+
           # A team is added to the file and the running gateway is told to read it again with SIGHUP. Then the file is
           # broken, and the gateway keeps what it has.
           ./llm-gateway keygen -id late > keygen2.txt
