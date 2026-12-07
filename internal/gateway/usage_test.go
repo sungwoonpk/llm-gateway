@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,6 +40,11 @@ type keyReport struct {
 		Key  counts `json:"key"`
 		Team counts `json:"team"`
 	} `json:"days"`
+	Models []struct {
+		Model string `json:"model"`
+		Key   counts `json:"key"`
+		Team  counts `json:"team"`
+	} `json:"models"`
 	Limits map[string]json.RawMessage `json:"limits"`
 }
 
@@ -62,6 +68,12 @@ type operatorReport struct {
 		Key   string `json:"key"`
 		Usage counts `json:"usage"`
 	} `json:"days"`
+	Models []struct {
+		Team  string `json:"team"`
+		Key   string `json:"key"`
+		Model string `json:"model"`
+		Usage counts `json:"usage"`
+	} `json:"models"`
 }
 
 // usageWithClock gives the gateway a ledger and a notion of today that follow the test's clock.
@@ -257,10 +269,10 @@ func TestAReportsFieldsComeInTheOrderAPersonReadsThem(t *testing.T) {
 	g := newMetered(t, `null`, `null`, `null`)
 	g.chat(keyA, ask)
 	body := readAll(t, g.do(http.MethodGet, "/v1/usage", keyA, "").Body)
-	assertOrder(t, body, `"object"`, `"team"`, `"key"`, `"from"`, `"to"`, `"totals"`, `"team_totals"`, `"days"`, `"limits"`)
+	assertOrder(t, body, `"object"`, `"team"`, `"key"`, `"from"`, `"to"`, `"totals"`, `"team_totals"`, `"days"`, `"models"`, `"limits"`)
 	rec := httptest.NewRecorder()
 	g.gateway.OperatorUsage().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage", nil))
-	assertOrder(t, rec.Body.String(), `"object"`, `"from"`, `"to"`, `"totals"`, `"teams"`, `"days"`)
+	assertOrder(t, rec.Body.String(), `"object"`, `"from"`, `"to"`, `"totals"`, `"teams"`, `"days"`, `"models"`)
 }
 
 func assertOrder(t *testing.T, body string, fields ...string) {
@@ -452,5 +464,146 @@ func TestWhenTheLedgerIsDownRequestsAreStillServedAndReportsSayWhy(t *testing.T)
 	g.gateway.OperatorUsage().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage", nil))
 	if rec.Code != 503 {
 		t.Fatalf("operator: %d", rec.Code)
+	}
+}
+
+// newTwoModels is a metered gateway with two aliases, smart and fast, and a key a2 that may send one request a minute.
+func newTwoModels(t *testing.T) *limitedGateway {
+	t.Helper()
+	clock := &testClock{t: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)}
+	price := `"price": {"input_per_million_usd": 100, "output_per_million_usd": 200}`
+	models := `[
+		{"alias": "smart", "targets": [{"provider": "mock1", "model": "upstream-large", ` + price + `}]},
+		{"alias": "fast", "targets": [{"provider": "mock1", "model": "upstream-small", ` + price + `}]}
+	]`
+	teams := fmt.Sprintf(`[
+		{"name": "team-a", "keys": [
+			{"id": "a1", "sha256": %q},
+			{"id": "a2", "sha256": %q, "limits": {"requests_per_minute": 1}}
+		]},
+		{"name": "team-b", "keys": [{"id": "b1", "sha256": %q}]}
+	]`, HashKey(keyA), HashKey(keyA2), HashKey(keyB))
+	return newLimitedTeams(t, models, teams, nil, mock.Faults{}, clock, usageWithClock(clock))
+}
+
+func askFor(model string) string {
+	return `{"model":"` + model + `","messages":[{"role":"user","content":"what is a gateway"}]}`
+}
+
+func TestAKeySeesItsUsageByModelAndItsTeamsToo(t *testing.T) {
+	g := newTwoModels(t)
+	g.chat(keyA, askFor("smart"))
+	g.chat(keyA, askFor("smart"))
+	g.chat(keyA, askFor("fast"))
+	g.chat(keyA, askFor("nope"))  // the client's mistake: no alias
+	g.chat(keyA2, askFor("fast")) // a team-mate
+	g.chat(keyB, askFor("smart")) // another team altogether
+	_, r := g.report(keyA, "")
+	type pair struct{ key, team int64 }
+	got := map[string]pair{}
+	var order []string
+	for _, m := range r.Models {
+		got[m.Model] = pair{m.Key.Requests, m.Team.Requests}
+		order = append(order, m.Model)
+	}
+	want := map[string]pair{"fast": {1, 2}, "none": {1, 1}, "smart": {2, 2}}
+	if len(got) != len(want) || strings.Join(order, ",") != "fast,none,smart" {
+		t.Fatalf("models %v: %+v", order, r.Models)
+	}
+	for m, w := range want {
+		if got[m] != w {
+			t.Fatalf("%s: key and team requests %v, want %v", m, got[m], w)
+		}
+	}
+	var sum int64
+	for _, m := range r.Models {
+		sum += m.Key.Requests
+	}
+	if sum != r.Totals.Requests {
+		t.Fatalf("the models add up to %d, the key's total is %d", sum, r.Totals.Requests)
+	}
+}
+
+func TestARefusedRequestIsCountedUnderTheModelItAskedFor(t *testing.T) {
+	g := newTwoModels(t)
+	g.chat(keyA2, askFor("smart"))
+	if resp := g.chat(keyA2, askFor("fast")); resp.StatusCode != 429 {
+		t.Fatal(resp.StatusCode)
+	}
+	_, r := g.report(keyA2, "")
+	byModel := map[string]counts{}
+	for _, m := range r.Models {
+		byModel[m.Model] = m.Key
+	}
+	if byModel["smart"].OK != 1 || byModel["fast"].Refused != 1 || byModel["fast"].OK != 0 {
+		t.Fatalf("%+v", byModel)
+	}
+}
+
+func TestWhatAClientWritesAsAModelNeverBecomesAGroup(t *testing.T) {
+	g := newTwoModels(t)
+	for i := range 30 {
+		g.chat(keyA, askFor(fmt.Sprintf("made-up-%d", i)))
+	}
+	_, r := g.report(keyA, "")
+	if len(r.Models) != 1 || r.Models[0].Model != "none" || r.Models[0].Key.Requests != 30 {
+		t.Fatalf("%+v", r.Models)
+	}
+	_, op := g.operator("")
+	if len(op.Models) != 1 || strings.Contains(fmt.Sprint(op.Models), "made-up") {
+		t.Fatalf("%+v", op.Models)
+	}
+}
+
+func TestTheOperatorSeesModelsPerKeyAndOneDayRowPerKey(t *testing.T) {
+	g := newTwoModels(t)
+	g.chat(keyA, askFor("smart"))
+	g.chat(keyA, askFor("fast"))
+	g.chat(keyA, askFor("fast"))
+	g.chat(keyA2, askFor("fast"))
+	g.chat(keyB, askFor("smart"))
+	g.clock.Advance(24 * time.Hour)
+	g.chat(keyA, askFor("smart"))
+
+	_, r := g.operator("")
+	var rows []string
+	for _, m := range r.Models {
+		rows = append(rows, fmt.Sprintf("%s/%s/%s=%d", m.Team, m.Key, m.Model, m.Usage.Requests))
+	}
+	want := "team-a/a1/fast=2,team-a/a1/smart=2,team-a/a2/fast=1,team-b/b1/smart=1"
+	if strings.Join(rows, ",") != want {
+		t.Fatalf("model rows %v, want %s", rows, want)
+	}
+	// One row for a key and a day, whatever the number of models: the shape of this part has not changed.
+	var days []string
+	for _, d := range r.Days {
+		days = append(days, fmt.Sprintf("%s %s/%s=%d", d.Date, d.Team, d.Key, d.Usage.Requests))
+	}
+	wantDays := "2026-01-01 team-a/a1=3,2026-01-01 team-a/a2=1,2026-01-01 team-b/b1=1,2026-01-02 team-a/a1=1"
+	if strings.Join(days, ",") != wantDays {
+		t.Fatalf("day rows %v, want %s", days, wantDays)
+	}
+	var sum int64
+	for _, m := range r.Models {
+		sum += m.Usage.Requests
+	}
+	if sum != r.Totals.Requests || r.Totals.Requests != 6 {
+		t.Fatalf("the model rows add up to %d, the total is %+v", sum, r.Totals)
+	}
+	if _, only := g.operator("?team=team-b"); len(only.Models) != 1 || only.Models[0].Team != "team-b" {
+		t.Fatalf("%+v", only.Models)
+	}
+}
+
+func TestAnIdleGatewayReportsNoModelsAsAnEmptyList(t *testing.T) {
+	g := newTwoModels(t)
+	body := readAll(t, g.do(http.MethodGet, "/v1/usage", keyA, "").Body)
+	if !strings.Contains(body, `"models":[]`) {
+		t.Fatalf("a client should get a list, not null: %s", body)
+	}
+	rec := httptest.NewRecorder()
+	g.gateway.OperatorUsage().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage", nil))
+	if !strings.Contains(rec.Body.String(), `"models":[]`) {
+		t.Fatalf("%s", rec.Body.String())
 	}
 }
