@@ -32,6 +32,7 @@ type Metrics struct {
 	breaker    *prometheus.GaugeVec
 	transition *prometheus.CounterVec
 	limited    *prometheus.CounterVec
+	reloads    *prometheus.CounterVec
 }
 
 // Latencies of an LLM call run from tens of milliseconds to a minute, so the buckets do too.
@@ -61,9 +62,11 @@ func New() *Metrics {
 	m.transition = counter("circuit_breaker_transitions_total", "Changes of a circuit breaker's state, by the state it changed to.", "provider", "to")
 	m.limited = counter("limited_total", "Requests refused by a limit: requests, tokens, budget, or unavailable (the limit store was down and the policy is deny). The key label is the key whose own limit refused the request, and empty when the team's limit did.", "team", "key", "reason")
 
+	m.reloads = counter("config_reloads_total", "Attempts to reload the configuration, by result: ok, invalid (the file could not be read or is not valid), needs_restart (it differs in settings that are only read at start-up) or failed.", "result")
+
 	m.registry.MustRegister(
 		m.requests, m.duration, m.ttft, m.tokens, m.cost, m.fallbacks, m.inflight, m.attempts, m.attemptDur,
-		m.breaker, m.transition, m.limited,
+		m.breaker, m.transition, m.limited, m.reloads,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 	return m
@@ -157,6 +160,9 @@ func (m *Metrics) BreakerChanged(provider string, state int, name string) {
 func (m *Metrics) Limited(team, key, reason string) {
 	m.limited.WithLabelValues(team, key, reason).Inc()
 }
+
+// ConfigReload records an attempt to reload the configuration and how it ended.
+func (m *Metrics) ConfigReload(result string) { m.reloads.WithLabelValues(result).Inc() }
 
 // Gauge registers a gauge whose value is read when Prometheus scrapes, for things that are state and not events.
 func (m *Metrics) Gauge(name, help string, value func() float64) {
