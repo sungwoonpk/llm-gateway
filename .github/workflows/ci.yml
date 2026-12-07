@@ -156,6 +156,13 @@ jobs:
           key=$(grep -o 'lgw-[0-9a-f]*' keygen.txt | head -1)
           hash=$(grep -o '"sha256": "[0-9a-f]*"' keygen.txt | grep -o '[0-9a-f]\{64\}')
           sed "s/REPLACE-WITH-THE-OUTPUT-OF-keygen/$hash/" examples/gateway.json > gateway.json
+          # The usage report is on the metrics listener, so this gateway gets one (it is kept by the reload below).
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open("gateway.json"))
+          cfg["observability"] = {"metrics_listen": "127.0.0.1:9464"}
+          json.dump(cfg, open("gateway.json", "w"))
+          PY
 
           ./llm-gateway mock -addr 127.0.0.1:9001 -name mock-openai &
           openai_pid=$!
@@ -220,6 +227,27 @@ jobs:
           grep -q '"tool_calls":\[{"function":{"arguments":' toolstream.txt
           grep -q '"finish_reason":"tool_calls"' toolstream.txt
           tail -2 toolstream.txt | grep -q '\[DONE\]'
+
+          # What was sent so far is in the usage report, by key, and by model. A request for a model the gateway does not
+          # have is counted too, under none, and what the client wrote as the model is not a group of its own.
+          curl -s -o /dev/null http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $key" \
+            -H 'Content-Type: application/json' -d '{"model":"made-up-by-the-client","messages":[{"role":"user","content":"hi"}]}'
+          ./llm-gateway usage -addr 127.0.0.1:9464 | tee usage-key.txt
+          grep -q '^search  *example ' usage-key.txt
+          grep -q 'TOTAL' usage-key.txt
+          ./llm-gateway usage -addr 127.0.0.1:9464 -by model | tee usage-model.txt
+          grep -q '^smart ' usage-model.txt
+          grep -q '^none ' usage-model.txt
+          ! grep -q 'made-up' usage-model.txt
+          ./llm-gateway usage -addr 127.0.0.1:9464 -json > usage.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open("usage.json"))
+          smart = [m for m in r["models"] if m["model"] == "smart"]
+          assert smart and smart[0]["usage"]["ok"] >= 6, r["models"]
+          assert smart[0]["usage"]["cost_usd"] >= 0, r["models"]
+          assert sum(m["usage"]["requests"] for m in r["models"]) == r["totals"]["requests"], r
+          PY
 
           # A team is added to the file and the running gateway is told to read it again with SIGHUP. Then the file is
           # broken, and the gateway keeps what it has.
