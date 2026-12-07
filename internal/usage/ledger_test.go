@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -124,7 +125,7 @@ func TestATotalThatCannotBeWrittenIsKeptAndWrittenOnceWhenTheStoreIsBack(t *test
 	for _, r := range report(t, l, "a", "b") {
 		got[r.Slot] += r.Requests
 	}
-	want := map[Slot]int64{{"a", "k1", "2026-12-06"}: 1001, {"a", "k2", "2026-12-06"}: 10, {"b", "k1", "2026-12-06"}: 100}
+	want := map[Slot]int64{{"a", "k1", "", "2026-12-06"}: 1001, {"a", "k2", "", "2026-12-06"}: 10, {"b", "k1", "", "2026-12-06"}: 100}
 	for s, n := range want {
 		if got[s] != n {
 			t.Fatalf("%+v = %d, want %d (every total exactly once, none lost)", s, got[s], n)
@@ -294,6 +295,20 @@ func TestAReportComesBackOldestDayFirstThenTeamThenKey(t *testing.T) {
 	want := []string{"2026-12-05 b k1", "2026-12-06 a k1", "2026-12-06 a k2", "2026-12-06 b k1"}
 	if strings.Join(order, ",") != strings.Join(want, ",") {
 		t.Fatalf("order %v, want %v", order, want)
+	}
+}
+
+func TestTheModelIsPartOfWhatAReportIsKeptFor(t *testing.T) {
+	l, _, _ := newLedger(0)
+	for _, m := range []string{"smart", "", "fast", "smart"} {
+		l.Record(Entry{Team: "a", Key: "k", Model: m, At: noon, Counts: Counts{Requests: 1}})
+	}
+	var got []string
+	for _, r := range report(t, l, "a") {
+		got = append(got, fmt.Sprintf("%q=%d", r.Model, r.Requests))
+	}
+	if want := `""=1,"fast"=1,"smart"=2`; strings.Join(got, ",") != want {
+		t.Fatalf("got %v, want models in name order with equal ones added up", got)
 	}
 }
 

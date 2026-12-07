@@ -23,7 +23,7 @@
 
 - The ledger is for reporting, not billing. Cost is the provider's reported tokens times the configured price; a target without a price counts as free; a stream cut before its usage arrived is a request with no tokens. Delivery of a total to Redis is at least once: a connection that fails after Redis applied a transaction but before the answer arrived is retried, and counts that total twice. That needs a failure in a window of microseconds, and it is not guarded against.
 - What has not been flushed is lost if the process is killed. A normal shutdown flushes. With a Redis ledger a report can be up to a second behind what other instances have seen.
-- Only totals per key and day are kept. There is no breakdown by model or provider (the Prometheus counters have that, by team) and nothing finer than a day.
+- Only totals per key and day are kept. There is no breakdown by model or provider (the Prometheus counters have that, by team) and nothing finer than a day. *Amended by [decision 0020](0020-usage-by-model-and-a-table-command.md): totals are now kept per key, model alias and day.*
 - A request is assigned to the UTC day it started in.
 - Any key can ask for its usage, and every call reads up to 31 days from the store. The range is capped for that reason. Nothing else limits how often a key may ask.
 - The key is asked before the team, so a request that both would refuse is reported as the key's. The client sees one reason at a time.

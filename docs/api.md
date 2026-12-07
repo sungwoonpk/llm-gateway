@@ -14,7 +14,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|
 | `POST /v1/chat/completions` | team key | Plain and streamed (`"stream": true`) chat completions. Any other field is passed through. |
 | `GET /v1/models` | team key | The aliases this team may use, in the OpenAI list shape, sorted. `owned_by` is always `llm-gateway`: which providers stand behind a model is not the client's business. |
-| `GET /v1/usage` | team key | What the calling key has used, and what its team has used in all, by day: requests and how they ended, tokens, dollars. `?from=2026-12-01&to=2026-12-06` (UTC days, at most 31, the month so far by default). Another key of the team is never shown. See [usage.md](usage.md). |
+| `GET /v1/usage` | team key | What the calling key has used, and what its team has used in all, by day and by model alias: requests and how they ended, tokens, dollars. `?from=2026-12-01&to=2026-12-06` (UTC days, at most 31, the month so far by default). Another key of the team is never shown. See [usage.md](usage.md). |
 | `GET /healthz` | none | `200 ok` while the process runs. |
 
 The operator's report of every team and key is not on this port. It is `GET /usage` on the metrics listener, see [usage.md](usage.md#the-operators-report).

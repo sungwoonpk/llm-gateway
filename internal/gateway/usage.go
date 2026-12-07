@@ -20,7 +20,9 @@ const maxKeyRangeDays = 31
 func (g *Gateway) SetUsage(l *usage.Ledger) { g.usage = l }
 
 // recordUsage adds a finished chat request to the ledger. Only requests with a valid key count: a request that did not
-// say who it is has no one to count it for. The request belongs to the UTC day it started in.
+// say who it is has no one to count it for. The request belongs to the UTC day it started in, and to the model alias
+// it resolved to, which is empty for a request that never did: what the client wrote as a model is not used, because
+// the number of totals must not depend on what a caller sends.
 func (g *Gateway) recordUsage(r *http.Request, in *info, began time.Time) {
 	if !isChat(r) || in.team == "" {
 		return
@@ -37,7 +39,7 @@ func (g *Gateway) recordUsage(r *http.Request, in *info, began time.Time) {
 	if in.usage != nil {
 		c.PromptTokens, c.CompletionTokens = int64(in.usage.PromptTokens), int64(in.usage.CompletionTokens)
 	}
-	g.usage.Record(usage.Entry{Team: in.team, Key: in.keyID, At: began, Counts: c})
+	g.usage.Record(usage.Entry{Team: in.team, Key: in.keyID, Model: in.alias, At: began, Counts: c})
 }
 
 // usageRange reads the from and to query parameters, days written as 2026-12-01 in UTC. Without them a report covers
@@ -84,6 +86,15 @@ func (s *snapshot) limitsFor(teamName, key string) *config.Limits {
 		}
 	}
 	return nil
+}
+
+// modelName is how a report names the totals of requests that never resolved to a model alias, the same word the
+// metrics use.
+func modelName(alias string) string {
+	if alias == "" {
+		return "none"
+	}
+	return alias
 }
 
 func usageFailed(w http.ResponseWriter, err error) {
@@ -141,6 +152,29 @@ func (g *Gateway) keyUsage(w http.ResponseWriter, r *http.Request) {
 	if days == nil {
 		days = []day{}
 	}
+	// The same totals by model alias, in name order. Rows come sorted by day, so they are gathered first.
+	type modelRow struct {
+		Model string       `json:"model"`
+		Key   usage.Counts `json:"key"`
+		Team  usage.Counts `json:"team"`
+	}
+	perModel := map[string]*modelRow{}
+	for _, row := range rows {
+		m := perModel[row.Model]
+		if m == nil {
+			m = &modelRow{Model: modelName(row.Model)}
+			perModel[row.Model] = m
+		}
+		m.Team = m.Team.Add(row.Counts)
+		if row.Key == id.keyID {
+			m.Key = m.Key.Add(row.Counts)
+		}
+	}
+	models := make([]modelRow, 0, len(perModel))
+	for _, m := range perModel {
+		models = append(models, *m)
+	}
+	sort.Slice(models, func(i, j int) bool { return models[i].Model < models[j].Model })
 	// A struct, not a map, so that the fields come out in the order a person reads them.
 	type limits struct {
 		Key  *config.Limits `json:"key"`
@@ -156,8 +190,9 @@ func (g *Gateway) keyUsage(w http.ResponseWriter, r *http.Request) {
 		Totals     usage.Counts `json:"totals"`
 		TeamTotals usage.Counts `json:"team_totals"`
 		Days       []day        `json:"days"`
+		Models     []modelRow   `json:"models"`
 		Limits     limits       `json:"limits"`
-	}{"usage", id.team, id.keyID, from.Format(usage.DayFormat), to.Format(usage.DayFormat), keyTotal, teamTotal, days,
+	}{"usage", id.team, id.keyID, from.Format(usage.DayFormat), to.Format(usage.DayFormat), keyTotal, teamTotal, days, models,
 		limits{in.snap.limitsFor(id.team, id.keyID), in.snap.limitsFor(id.team, "")}})
 }
 
@@ -205,8 +240,15 @@ func (g *Gateway) OperatorUsage() http.Handler {
 			Key   string       `json:"key"`
 			Usage usage.Counts `json:"usage"`
 		}
+		type modelRow struct {
+			Team  string       `json:"team"`
+			Key   string       `json:"key"`
+			Model string       `json:"model"`
+			Usage usage.Counts `json:"usage"`
+		}
 		byTeam := map[string]map[string]usage.Counts{}
 		days := []dayRow{}
+		perModel := map[[3]string]usage.Counts{}
 		var total usage.Counts
 		for _, row := range rows {
 			if byTeam[row.Team] == nil {
@@ -214,8 +256,28 @@ func (g *Gateway) OperatorUsage() http.Handler {
 			}
 			byTeam[row.Team][row.Key] = byTeam[row.Team][row.Key].Add(row.Counts)
 			total = total.Add(row.Counts)
+			perModel[[3]string{row.Team, row.Key, row.Model}] = perModel[[3]string{row.Team, row.Key, row.Model}].Add(row.Counts)
+			// Rows of one key and day are next to each other, one for each model: a day row is their sum.
+			if n := len(days); n > 0 && days[n-1].Date == row.Day && days[n-1].Team == row.Team && days[n-1].Key == row.Key {
+				days[n-1].Usage = days[n-1].Usage.Add(row.Counts)
+				continue
+			}
 			days = append(days, dayRow{Date: row.Day, Team: row.Team, Key: row.Key, Usage: row.Counts})
 		}
+		models := make([]modelRow, 0, len(perModel))
+		for k, c := range perModel {
+			models = append(models, modelRow{Team: k[0], Key: k[1], Model: modelName(k[2]), Usage: c})
+		}
+		sort.Slice(models, func(i, j int) bool {
+			a, b := models[i], models[j]
+			if a.Team != b.Team {
+				return a.Team < b.Team
+			}
+			if a.Key != b.Key {
+				return a.Key < b.Key
+			}
+			return a.Model < b.Model
+		})
 		out := []teamTotals{}
 		for _, t := range cfg.Teams {
 			if only != "" && t.Name != only {
@@ -251,6 +313,7 @@ func (g *Gateway) OperatorUsage() http.Handler {
 			Totals usage.Counts `json:"totals"`
 			Teams  []teamTotals `json:"teams"`
 			Days   []dayRow     `json:"days"`
-		}{"usage_report", from.Format(usage.DayFormat), to.Format(usage.DayFormat), total, out, days})
+			Models []modelRow   `json:"models"`
+		}{"usage_report", from.Format(usage.DayFormat), to.Format(usage.DayFormat), total, out, days, models})
 	})
 }
