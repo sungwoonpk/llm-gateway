@@ -1,39 +1,56 @@
 # llm-gateway
 
-One OpenAI-compatible endpoint in front of several LLM providers. When a provider fails, the request moves to the next one in the chain. Teams get their own keys, model lists, rate limits and dollar budgets, streamed answers are relayed chunk by chunk, and every request leaves a log line, metrics and a trace. It is a demo project: everything runs against built-in mock providers, so it needs no account, no API key and no money.
+[![CI](https://github.com/sungwoonpk/llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/sungwoonpk/llm-gateway/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/sungwoonpk/llm-gateway/actions/workflows/codeql.yml/badge.svg)](https://github.com/sungwoonpk/llm-gateway/actions/workflows/codeql.yml)
 
-Status: all five milestones of the [roadmap](docs/roadmap.md) are done. Under load, with the first provider taken down for a third of the run, every request was still answered; the gateway adds about 0.3 to 0.4 ms at p50 and about 1 ms at p99 over a call straight to the provider, on a laptop over loopback ([performance.md](docs/performance.md)).
+**One address for your app to reach several AI providers. If one goes down, requests move to another, and every team stays inside its budget.**
 
-## Why it is built this way
+Built with Go, Redis, Prometheus, OpenTelemetry and Grafana. It is a demo project that runs on built-in simulated providers, so trying it needs no account, no API key and no money.
 
-| Choice | Reason |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/failover-dark.svg">
+  <img src="docs/images/failover-light.svg" alt="Animation: requests go to Provider A, move to Provider B while A is down, and move back when it recovers" width="880">
+</picture>
+
+## What it solves
+
+| Problem | What the gateway does |
 |---|---|
-| OpenAI chat-completions as the front door | Any SDK works by changing a base URL, and providers become interchangeable. [Decision 0001](docs/decisions/0001-openai-compatible-front-door.md) |
-| Go, with the proxy, routing and configuration on the standard library | Low overhead, many concurrent streams, little to patch. Redis, Prometheus and OpenTelemetry clients are the dependencies, each with its own decision. [Decision 0002](docs/decisions/0002-go-standard-library-json-config.md) |
-| Mock providers that can fail on command | A gateway is judged by what it does when a provider is slow, down or cut off. [Decision 0003](docs/decisions/0003-mock-first-no-paid-services.md) |
-| Fail over only before the first chunk of a stream | After that, switching would splice two answers together. [Decision 0004](docs/decisions/0004-first-chunk-before-the-status-line.md) |
-| Retry some failures, move on from others, return the client's own mistakes | [Decision 0007](docs/decisions/0007-retry-and-failover-policy.md) |
-| A circuit breaker and a retry budget per provider | A dead provider costs one fast refusal, and retries cannot become a storm. [0008](docs/decisions/0008-circuit-breaker.md), [0009](docs/decisions/0009-retry-budget.md) |
-| Teams and models reload on SIGHUP, all or nothing, and each request keeps the configuration it started with | Adding a key must not cost the streams that are running. [Decision 0018](docs/decisions/0018-reload-teams-and-models-on-sighup.md) |
-| Usage kept per key and model alias, and read as a table | A group a caller cannot name cannot be grown by a caller. [Decision 0020](docs/decisions/0020-usage-by-model-and-a-table-command.md) |
-| Metrics on their own listener, with labels clients cannot grow; traces with a span per try and none of the content | [0014](docs/decisions/0014-metrics-and-their-labels.md), [0015](docs/decisions/0015-traces-with-opentelemetry.md) |
-| Load that keeps its schedule, and overhead measured as a difference from a direct call | A closed loop hides stalls, and a bare number hides the noise. [Decision 0016](docs/decisions/0016-open-loop-load-and-overhead-by-difference.md) |
-| Reserve an estimate, then settle to the real count | A limit only holds under concurrency if it is charged before the answer exists. [Decision 0011](docs/decisions/0011-reserve-then-settle.md) |
-| Redis for limits shared between instances, and the operator picks what happens when it is down | [0012](docs/decisions/0012-redis-for-shared-limits.md), [0013](docs/decisions/0013-when-the-limit-store-is-down.md) |
+| An AI provider has an outage and your app stops working | Sends the same request to a backup provider |
+| A provider gets slow and users wait | Can also ask the backup and use whichever answers first |
+| One team spends the whole AI budget | Limits requests, tokens and dollars for each team and key |
+| Every AI vendor has its own API format | Takes the OpenAI format and translates it for Anthropic, streaming and tool calls included |
+| Nobody knows where the money went | Records cost by team, key, model and day, with a live dashboard |
 
-## What it does
+## Results
 
-- Relays `POST /v1/chat/completions`, plain and streamed, and passes unknown request fields through untouched.
-- Gives each model alias a chain of providers. The first answers while it is healthy, the others take over when it is not.
-- Speaks the OpenAI protocol (also Ollama and anything that copies it) and the Anthropic Messages API, translated both ways, streams and tool calls included, so that a tool conversation can fail over from one to the other.
-- Retries with jittered backoff, honours `Retry-After`, stops calling a provider that keeps failing (or, with `slow_after`, keeps hanging), lets one test request through to see when it is back, and can start the next provider early when a call turns slow (`hedge`).
-- Authenticates team keys stored as SHA-256 hashes, with a model allow-list per team.
-- Limits each team's requests and tokens per minute and its dollars per day or month, and a single key inside a team on top of that, in memory or through Redis so that several instances share one limit, and answers 429 with the headers OpenAI's clients read.
-- Keeps a ledger of what each key used per day and model (requests and how they ended, tokens, dollars): a key reads its own at `GET /v1/usage`, and the operator reads every team, key and model from the metrics listener, or as a table with `llm-gateway usage`.
-- Reads its teams, keys, limits and models again on SIGHUP, all or nothing, without dropping a request that is running.
-- Translates failures into honest statuses (429, 502, 503, 504, 400) and never leaks provider credentials.
-- Logs one JSON line per request: team, model, the provider that answered, every attempt, time to first token, tokens. Never a key or a prompt.
-- Serves Prometheus metrics on a listener of its own and exports OpenTelemetry traces (a span for the request, the limit check and every try of a provider, with the trace context passed on to the provider). A Grafana dashboard is provisioned from files.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/outage-dark.svg">
+  <img src="docs/images/outage-light.svg" alt="Chart: the backup answers while the primary is down for 5 seconds, and all 750 requests are answered" width="880">
+</picture>
+
+| Measured | Result |
+|---|---|
+| Primary provider failing for 5 seconds, 50 requests a second | 750 of 750 requests answered |
+| Primary provider hanging without an answer, slowest request | 10 s, down to 0.28 s with slow-call detection and hedging |
+| Delay the gateway adds, at 500 requests a second | 0.3 to 0.4 ms for the median request, about 1 ms at p99 |
+
+Measured on one laptop against simulated providers. How, and what was not measured: [performance.md](docs/performance.md).
+
+## How it works
+
+```mermaid
+flowchart LR
+    app([Your app]) --> key
+    subgraph gateway [llm-gateway]
+        direction LR
+        key[Check the key] --> limit[Check limits and budget] --> route[Pick a provider, retry or switch]
+    end
+    route --> openai([OpenAI API or Ollama])
+    route --> anthropic([Anthropic API])
+    limit <--> redis[(Redis: limits shared by all copies)]
+    gateway -.-> watch([Prometheus, OpenTelemetry, Grafana])
+```
 
 ## Try it
 
@@ -70,6 +87,7 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 
 | Doc | Contents |
 |---|---|
+| [docs/features.md](docs/features.md) | Everything the gateway does, in detail |
 | [docs/routing.md](docs/routing.md) | What is retried, what fails over, the breaker, the budget, streams |
 | [docs/observability.md](docs/observability.md) | Metrics, traces, the compose stack and the dashboard |
 | [docs/performance.md](docs/performance.md) | An outage under load, what the gateway adds to a request at p50 and p99, how it was measured and what was not |
@@ -82,8 +100,8 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 | [docs/mock-provider.md](docs/mock-provider.md) | The mock and its fault injection |
 | [docs/development.md](docs/development.md) | Make targets, CI jobs, how it is tested |
 | [docs/roadmap.md](docs/roadmap.md) | Milestones, what is missing, what is unverified |
-| [docs/decisions/](docs/decisions/) | Why things are the way they are |
+| [docs/decisions/](docs/decisions/README.md) | Why things are the way they are |
 
 ## Honest status
 
-All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes, runs two gateways against a real Redis to check that they share a limit and survive losing it, takes a provider down under load and checks the success rate it measures, and brings up the whole compose stack and checks Prometheus, Grafana and Tempo from outside, including that the dashboard's own success-rate query held through an outage. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.**
+Everything is tested against the simulated providers, and CI also runs the gateway as separate processes, against a real Redis, and with the whole monitoring stack ([development.md](docs/development.md)). **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** What is missing: [roadmap.md](docs/roadmap.md#what-is-not-there-yet).
