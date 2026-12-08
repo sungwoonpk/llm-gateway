@@ -9,7 +9,7 @@ Status: all five milestones of the [roadmap](docs/roadmap.md) are done. Under lo
 | Choice | Reason |
 |---|---|
 | OpenAI chat-completions as the front door | Any SDK works by changing a base URL, and providers become interchangeable. [Decision 0001](docs/decisions/0001-openai-compatible-front-door.md) |
-| Go, standard library only | Low overhead, many concurrent streams, nothing to patch. [Decision 0002](docs/decisions/0002-go-standard-library-json-config.md) |
+| Go, with the proxy, routing and configuration on the standard library | Low overhead, many concurrent streams, little to patch. Redis, Prometheus and OpenTelemetry clients are the dependencies, each with its own decision. [Decision 0002](docs/decisions/0002-go-standard-library-json-config.md) |
 | Mock providers that can fail on command | A gateway is judged by what it does when a provider is slow, down or cut off. [Decision 0003](docs/decisions/0003-mock-first-no-paid-services.md) |
 | Fail over only before the first chunk of a stream | After that, switching would splice two answers together. [Decision 0004](docs/decisions/0004-first-chunk-before-the-status-line.md) |
 | Retry some failures, move on from others, return the client's own mistakes | [Decision 0007](docs/decisions/0007-retry-and-failover-policy.md) |
@@ -86,4 +86,4 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 
 ## Honest status
 
-All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes, runs two gateways against a real Redis to check that they share a limit and survive losing it, takes a provider down under load and checks the success rate it measures, and brings up the whole compose stack and checks Prometheus, Grafana and Tempo from outside, including that the dashboard's own success-rate query held through an outage. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** The Anthropic translation does not cover tool calls yet: those requests need an OpenAI-protocol provider in the chain.
+All tests (with the race detector) pass against the mocks, and CI runs the gateway and two mocks as separate processes, takes one provider down and checks that the answer still comes, runs two gateways against a real Redis to check that they share a limit and survive losing it, takes a provider down under load and checks the success rate it measures, and brings up the whole compose stack and checks Prometheus, Grafana and Tempo from outside, including that the dashboard's own success-rate query held through an outage. **Nothing has been run against OpenAI, Anthropic or a real Ollama server.**
