@@ -656,6 +656,14 @@ func TestTheComposeExampleHangsTogether(t *testing.T) {
 			t.Errorf("compose.yaml has no service %s", want)
 		}
 	}
+	// The gateway and the mocks share one image. If more than one service builds it, Compose builds them in parallel and
+	// they race to name it ("image already exists").
+	if n := strings.Count(compose, "build:\n"); n != 1 {
+		t.Errorf("the shared image must be built by one service, compose.yaml has %d build sections", n)
+	}
+	if !strings.Contains(compose, "<<: *gateway-image\n    build:") {
+		t.Errorf("the build section belongs to a service, not to the settings every service copies")
+	}
 	if cfg.Limiter.Redis == nil || cfg.Limiter.Redis.Addr != "redis:6379" {
 		t.Errorf("the limiter should use the redis service: %+v", cfg.Limiter.Redis)
 	}

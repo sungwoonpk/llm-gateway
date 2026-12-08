@@ -5,11 +5,10 @@
 #   open http://127.0.0.1:3000   (Grafana, dashboard "LLM Gateway")
 name: llm-gateway
 
+# The gateway and the two mocks run the same image. Only the gateway builds it: when each of them did, Compose built it
+# three times in parallel and the builds raced to name it.
 x-gateway-image: &gateway-image
   image: llm-gateway:compose
-  build:
-    context: ../..
-    dockerfile: Dockerfile
 
 services:
   redis:
@@ -22,16 +21,21 @@ services:
 
   mock-openai:
     <<: *gateway-image
+    pull_policy: never
     command: ["mock", "-addr", "0.0.0.0:9001", "-name", "mock-openai", "-faults", '{"latency_ms":120,"jitter_ms":80,"chunk_delay_ms":15}']
     ports: ["127.0.0.1:9001:9001"]
 
   mock-anthropic:
     <<: *gateway-image
+    pull_policy: never
     command: ["mock", "-addr", "0.0.0.0:9002", "-name", "mock-anthropic", "-faults", '{"latency_ms":150,"jitter_ms":80,"chunk_delay_ms":15}']
     ports: ["127.0.0.1:9002:9002"]
 
   gateway:
     <<: *gateway-image
+    build:
+      context: ../..
+      dockerfile: Dockerfile
     command: ["serve", "-config", "/etc/llm-gateway/gateway.json"]
     volumes:
       - ./gateway.json:/etc/llm-gateway/gateway.json:ro
