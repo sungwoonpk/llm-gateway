@@ -37,6 +37,12 @@ Built with Go, Redis, Prometheus, OpenTelemetry and Grafana. It is a demo projec
 
 Measured on one laptop against simulated providers. How, and what was not measured: [performance.md](docs/performance.md).
 
+## The live dashboard
+
+![Grafana dashboard during an outage: success stays at 100 percent while answers move from one provider to the other and the circuit breaker opens](docs/images/dashboard.png)
+
+A real run of the included stack (`make stack-up`, then `make failover`): the primary provider (yellow) was taken down and the backup (green) took over. 4,800 requests, all answered. The providers and the money are simulated.
+
 ## How it works
 
 <picture>

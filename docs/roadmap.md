@@ -22,7 +22,7 @@
 
 ## Not verified against real services
 
-The overhead figures in [performance.md](performance.md) are from one laptop with the load generator, the gateway and the mocks sharing it, over loopback, with the in-memory limit store. `scripts/check-failover.sh` runs against the compose stack only in CI, where it passes; it was also rehearsed here against real gateway and mock processes and a stand-in for Prometheus and Grafana.
+The overhead figures in [performance.md](performance.md) are from one laptop with the load generator, the gateway and the mocks sharing it, over loopback, with the in-memory limit store. `scripts/check-failover.sh` runs against the compose stack in CI, where it passes, and has been run once on the same laptop, see [performance.md](performance.md#not-verified).
 
 Reloading was exercised with real processes and a real SIGHUP against the mock, in CI and by hand, but never with a deployment's own tooling (a service manager, a Kubernetes sidecar writing the file), and not with a Redis-backed limiter under a reload that changes limits while other instances still run the old file: each instance applies its own file, and nothing checks that they agree.
 
