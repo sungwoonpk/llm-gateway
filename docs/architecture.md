@@ -34,7 +34,7 @@ A refused request never reaches a provider. The tests count the provider's reque
 
 | Package | Job |
 |---|---|
-| `cmd/llm-gateway` | The command line: `serve`, `mock`, `keygen`, `demo`, `loadtest`, `bench`. `selfstack.go` starts the in-process topology (two mocks and a gateway) that `demo`, `loadtest` and `bench` share. |
+| `cmd/llm-gateway` | The command line: `serve`, `mock`, `keygen`, `demo`, `loadtest`, `bench`, `usage`. `selfstack.go` starts the in-process topology (two mocks and a gateway) that `demo`, `loadtest` and `bench` share. |
 | `internal/chat` | The types everything agrees on: `Request`, `Provider`, `Stream`, `Chunk`, `UpstreamError`. No I/O. |
 | `internal/config` | Strict JSON loading, defaults, and validation that reports every problem at once. |
 | `internal/gateway` | The HTTP handler: auth, model lookup, relaying, error translation, the access log. Everything it derives from the configuration (keys, routes, limits, prices) lives in one immutable snapshot that a request takes when it starts and a reload replaces. |

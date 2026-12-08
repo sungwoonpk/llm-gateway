@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="330" viewBox="0 0 880 330" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>A request is checked for its key, limits and budget, then sent to a provider</title>
+<rect x="0.5" y="0.5" width="879" height="329" rx="12" fill="#0d1117" stroke="#30363d" />
+<defs><marker id="head" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#9c9c9c"/></marker></defs>
+<rect x="158" y="46" width="486" height="160" rx="12" fill="none" stroke="#338ced" stroke-width="2"/>
+<text x="174" y="72" font-size="15" font-weight="600" fill="#efefef" text-anchor="start">llm-gateway</text>
+<rect x="20" y="100" width="104" height="70" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="72.0" y="132.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">Your app</text><text x="72.0" y="151.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">request</text>
+<rect x="174" y="100" width="130" height="70" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="239.0" y="132.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">1. Who is it?</text><text x="239.0" y="151.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">check the key</text>
+<rect x="336" y="100" width="130" height="70" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="401.0" y="132.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">2. Allowed?</text><text x="401.0" y="151.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">limits and budget</text>
+<rect x="498" y="100" width="130" height="70" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="563.0" y="132.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">3. Who answers?</text><text x="563.0" y="151.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">retry or switch</text>
+<rect x="702" y="62" width="158" height="62" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="781.0" y="90.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">OpenAI API</text><text x="781.0" y="109.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">or Ollama</text>
+<rect x="702" y="146" width="158" height="62" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="781.0" y="174.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">Anthropic API</text><text x="781.0" y="193.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">translated</text>
+<rect x="336" y="246" width="130" height="62" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="401.0" y="274.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">Redis</text><text x="401.0" y="293.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">shared limits</text>
+<rect x="498" y="246" width="130" height="62" rx="10" fill="#161b22" stroke="#474747" stroke-width="2"/><text x="563.0" y="274.0" font-size="14" font-weight="600" fill="#efefef" text-anchor="middle">Grafana</text><text x="563.0" y="293.0" font-size="13" font-weight="400" fill="#9c9c9c" text-anchor="middle">metrics, traces</text>
+<path d="M124 135 H172" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" />
+<path d="M304 135 H334" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" />
+<path d="M466 135 H496" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" />
+<path d="M628 122 C 668 122, 662 93, 700 93" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" />
+<path d="M628 148 C 668 148, 662 177, 700 177" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" />
+<path d="M401 170 V244" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" />
+<path d="M563 206 V244" fill="none" stroke="#9c9c9c" stroke-width="1.5" marker-end="url(#head)" stroke-dasharray="4 4"/>
+</svg>
