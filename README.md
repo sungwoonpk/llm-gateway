@@ -39,18 +39,10 @@ Measured on one laptop against simulated providers. How, and what was not measur
 
 ## How it works
 
-```mermaid
-flowchart LR
-    app([Your app]) --> key
-    subgraph gateway [llm-gateway]
-        direction LR
-        key[Check the key] --> limit[Check limits and budget] --> route[Pick a provider, retry or switch]
-    end
-    route --> openai([OpenAI API or Ollama])
-    route --> anthropic([Anthropic API])
-    limit <--> redis[(Redis: limits shared by all copies)]
-    gateway -.-> watch([Prometheus, OpenTelemetry, Grafana])
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/request-dark.svg">
+  <img src="docs/images/request-light.svg" alt="Diagram: a request is checked for its key, limits and budget, then sent to OpenAI or Anthropic, with Redis for shared limits and Grafana for monitoring" width="880">
+</picture>
 
 ## Try it
 
