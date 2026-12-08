@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="340" viewBox="0 0 880 340" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title>750 requests sent, 750 answered while the primary provider was down for 5 seconds</title>
+<rect x="0.5" y="0.5" width="879" height="339" rx="12" fill="#ffffff" stroke="#d8dee4" />
+<text x="32" y="38" font-size="19" font-weight="600" fill="#191919" text-anchor="start">Primary provider fails for 5 seconds. No request is lost.</text>
+<text x="32" y="62" font-size="13" font-weight="400" fill="#666666" text-anchor="start">Requests answered each second in a load test with simulated providers. 750 sent, 750 answered.</text>
+<rect x="32" y="76" width="12" height="12" rx="3" fill="#257de0" stroke="none" />
+<text x="50" y="87" font-size="13" font-weight="400" fill="#191919" text-anchor="start">Answered by the primary</text>
+<rect x="232" y="76" width="12" height="12" rx="3" fill="#f47230" stroke="none" />
+<text x="250" y="87" font-size="13" font-weight="400" fill="#191919" text-anchor="start">Answered by the backup</text>
+<rect x="330" y="126" width="260" height="174" rx="0" fill="#dc3c3d" stroke="none" fill-opacity="0.07"/>
+<text x="460.0" y="120" font-size="13" font-weight="600" fill="#191919" text-anchor="middle">primary is down</text>
+<line x1="70" y1="220.0" x2="850" y2="220.0" stroke="#e7e7e7"/>
+<line x1="70" y1="140.0" x2="850" y2="140.0" stroke="#e7e7e7"/>
+<text x="60" y="304.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">0</text>
+<text x="60" y="224.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">25</text>
+<text x="60" y="144.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end">50</text>
+<path d="M84.0 300.0 V144.0 Q84.0 140.0 88.0 140.0 H104.0 Q108.0 140.0 108.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M136.0 300.0 V144.0 Q136.0 140.0 140.0 140.0 H156.0 Q160.0 140.0 160.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M188.0 300.0 V144.0 Q188.0 140.0 192.0 140.0 H208.0 Q212.0 140.0 212.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M240.0 300.0 V144.0 Q240.0 140.0 244.0 140.0 H260.0 Q264.0 140.0 264.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M292.0 300.0 V144.0 Q292.0 140.0 296.0 140.0 H312.0 Q316.0 140.0 316.0 144.0 V300.0 Z" fill="#257de0"/>
+<rect x="344.0" y="296.8" width="24" height="3.2" fill="#257de0"/>
+<path d="M344.0 294.8 V144.0 Q344.0 140.0 348.0 140.0 H364.0 Q368.0 140.0 368.0 144.0 V294.8 Z" fill="#f47230"/>
+<path d="M396.0 300.0 V144.0 Q396.0 140.0 400.0 140.0 H416.0 Q420.0 140.0 420.0 144.0 V300.0 Z" fill="#f47230"/>
+<path d="M448.0 300.0 V144.0 Q448.0 140.0 452.0 140.0 H468.0 Q472.0 140.0 472.0 144.0 V300.0 Z" fill="#f47230"/>
+<path d="M500.0 300.0 V144.0 Q500.0 140.0 504.0 140.0 H520.0 Q524.0 140.0 524.0 144.0 V300.0 Z" fill="#f47230"/>
+<path d="M552.0 300.0 V144.0 Q552.0 140.0 556.0 140.0 H572.0 Q576.0 140.0 576.0 144.0 V300.0 Z" fill="#f47230"/>
+<rect x="604.0" y="165.6" width="24" height="134.4" fill="#257de0"/>
+<path d="M604.0 163.6 V144.0 Q604.0 140.0 608.0 140.0 H624.0 Q628.0 140.0 628.0 144.0 V163.6 Z" fill="#f47230"/>
+<path d="M656.0 300.0 V144.0 Q656.0 140.0 660.0 140.0 H676.0 Q680.0 140.0 680.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M708.0 300.0 V144.0 Q708.0 140.0 712.0 140.0 H728.0 Q732.0 140.0 732.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M760.0 300.0 V144.0 Q760.0 140.0 764.0 140.0 H780.0 Q784.0 140.0 784.0 144.0 V300.0 Z" fill="#257de0"/>
+<path d="M812.0 300.0 V144.0 Q812.0 140.0 816.0 140.0 H832.0 Q836.0 140.0 836.0 144.0 V300.0 Z" fill="#257de0"/>
+<line x1="70" y1="300" x2="850" y2="300" stroke="#c2c2c2"/>
+<text x="70" y="320" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">0s</text>
+<text x="330" y="320" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">5s</text>
+<text x="590" y="320" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">10s</text>
+<text x="850" y="320" font-size="12" font-weight="400" fill="#666666" text-anchor="middle">15s</text>
+</svg>
