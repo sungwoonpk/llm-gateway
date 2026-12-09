@@ -74,6 +74,7 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 | See who answered | Look at the `X-Gateway-Provider` and `X-Gateway-Attempts` headers, or the `attempts` field of the log line |
 | Add a fallback, change the retry policy or give a team limits | [docs/configuration.md](docs/configuration.md) |
 | Point a model at Ollama | A provider with `base_url` `http://127.0.0.1:11434/v1`, see [examples/gateway.json](examples/gateway.json) |
+| Check the gateway against a real local model (free, needs Ollama) | `scripts/check-ollama.sh` |
 | See the dashboard (needs Docker) | `make stack-up`, `make traffic`, then <http://127.0.0.1:3000>, see [docs/observability.md](docs/observability.md) |
 | Send load, take a provider down and up, and read the success rate | `make loadtest` (output in [docs/performance.md](docs/performance.md)) |
 | See who used how much, or what each model cost | `bin/llm-gateway usage -addr 127.0.0.1:9464` (add `-by model`), needs `observability.metrics_listen`, see [docs/usage.md](docs/usage.md) |
@@ -102,4 +103,4 @@ bin/llm-gateway serve -config gateway.json                       # the gateway, 
 
 ## Honest status
 
-Everything is tested against the simulated providers, and CI also runs the gateway as separate processes, against a real Redis, and with the whole monitoring stack ([development.md](docs/development.md)). **Nothing has been run against OpenAI, Anthropic or a real Ollama server.** What is missing: [roadmap.md](docs/roadmap.md#what-is-not-there-yet).
+Everything is tested against the simulated providers, and CI also runs the gateway as separate processes, against a real Redis, and with the whole monitoring stack ([development.md](docs/development.md)). It has also run against a real model, llama3.2 on Ollama: plain, streamed and tool-call requests, a fallback to it, and the Anthropic translation against Ollama's Anthropic-compatible endpoint ([check-ollama.sh](scripts/check-ollama.sh)). **Nothing has been run against OpenAI's or Anthropic's own services.** What is missing: [roadmap.md](docs/roadmap.md#what-is-not-there-yet).

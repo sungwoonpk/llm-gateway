@@ -75,6 +75,21 @@ Time is injected, so refills are tested without waiting: the Redis store takes a
 - Metrics are checked by name, labels and value, for cardinality (twenty made-up model names do not reach the page) and for the Prometheus naming conventions.
 - The dashboard is a file, so a test reads it: every query must use metrics and labels the gateway really has, and every metric must have a panel. `TestTheComposeExampleHangsTogether` checks that the ports, hostnames and demo keys in the compose files agree with the gateway's configuration.
 
+## Against a real model
+
+CI has no model, so `scripts/check-ollama.sh` is run by hand. It needs `bin/llm-gateway`, `jq`, and an Ollama with the model pulled (`ollama serve`, `ollama pull llama3.2`). It starts the gateway and a mock that answers 503 to everything, then checks through the gateway, against the real model:
+
+| Check | What it requires |
+|---|---|
+| A plain request | A 200, text, `X-Gateway-Provider: ollama`, and token counts from the model |
+| A streamed request | At least three chunks, ending in `[DONE]` |
+| A tool call | A 200. Whether the model calls the tool is its own choice, so a text answer is reported as a note, not a failure |
+| A fallback | The first provider (the mock, down) is tried, the model answers |
+| The Anthropic protocol | The same model through Ollama's Anthropic-compatible endpoint: a plain request, a stream and a tool call, so that the translation meets a real server. An Ollama without that endpoint is reported as a note |
+| The usage report | The requests and the model's completion tokens are in it |
+
+First run, 9 December 2026, Ollama 0.40.21 with llama3.2 on an Apple M3 Pro: every check passed, and the model did call `get_weather` with `{"city":"Seoul"}` over both protocols. What this does not show: OpenAI's or Anthropic's own services, a model that is slow or large, or any load. Token counts are whatever the server reports. Ollama's Anthropic endpoint reported 1 prompt token for a prompt it had just answered over the other protocol, probably because it counts only what it had to evaluate again, so cost figures from a server like that are lower than the real size of the prompt.
+
 ## Gotchas
 
 - A test that reads a response only up to the headers can race with the access log line, which is written when the handler returns. Read the body to its end, then wait for the line.

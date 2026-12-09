@@ -13,7 +13,7 @@ The tests, the demo and CI use `internal/mock`, a provider stand-in that speaks 
 ## Costs
 
 - A mock proves the gateway handles the protocol as written down. It does not prove a real provider behaves that way.
-- **Not verified against the real services.** The OpenAI-compatible adapter has not been run against OpenAI or against a real Ollama server. Quirks of a real service, such as an extra field or a different error body, would only show up there. The README says so too.
+- **Not verified against the real services.** The OpenAI-compatible adapter has not been run against OpenAI. It has been run against a real Ollama server (see [development.md](../development.md#against-a-real-model)), which is free. Quirks of a real service, such as an extra field or a different error body, would only show up there. The README says so too.
 
 ## Alternatives
 
